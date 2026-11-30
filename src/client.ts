@@ -61,6 +61,11 @@ export class SMTPClient {
 		})
 	}
 
+	/** Close the current connection. A later send reconnects automatically. */
+	public close(): void {
+		this.smtp.close()
+	}
+
 	public send<T extends Message | MessageHeaders>(
 		msg: T,
 		callback: MessageCallback<T>

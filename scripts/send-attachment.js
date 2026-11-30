@@ -34,7 +34,7 @@ Timestamp: ${new Date().toISOString()}`
 	} catch (error) {
 		console.error('Failed to send email with attachment:', error)
 	} finally {
-		client.smtp.close()
+		client.close()
 	}
 }
 

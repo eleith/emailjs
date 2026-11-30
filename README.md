@@ -68,7 +68,7 @@ async function sendMyEmail() {
 	} catch (err) {
 		console.error('Failed to send email:', err)
 	} finally {
-		client.smtp.close() // Don't forget to close the connection!
+		client.close()
 	}
 }
 
@@ -126,7 +126,7 @@ async function sendRichEmail() {
 	} catch (err) {
 		console.error('Failed to send rich email:', err)
 	} finally {
-		client.smtp.close()
+		client.close()
 	}
 }
 
@@ -180,6 +180,11 @@ try {
 	console.error('Failed to send:', err)
 }
 ```
+
+### `SMTPClient#close()`
+
+Closes the current connection and may interrupt an active send. Queued and future
+sends reconnect automatically. Idle connections close on their own.
 
 ### `new Message(headers)`
 

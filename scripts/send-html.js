@@ -34,7 +34,7 @@ async function sendHtmlEmail() {
 	} catch (error) {
 		console.error('Failed to send HTML email:', error)
 	} finally {
-		client.smtp.close()
+		client.close()
 	}
 }
 
