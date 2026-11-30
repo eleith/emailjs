@@ -901,7 +901,8 @@ export class SMTPConnection extends EventEmitter {
 		closingTransport?.failPendingReplies()
 		closingMonitor?.stop()
 		if (closingSocket) {
-			if (force) {
+			// end() flushes an open connection; it doesn't cancel a pending dial.
+			if (force || closingSocket.connecting) {
 				closingSocket.destroy()
 				this.log('smtp connection destroyed!')
 			} else {

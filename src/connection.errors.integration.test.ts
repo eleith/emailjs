@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { createServer, Server, Socket } from 'net'
+import { once } from 'node:events'
 import { SMTPConnection, SMTPState } from './connection.js'
 import { SMTPErrorStates } from './error.js'
 
@@ -23,6 +24,27 @@ describe('SMTPConnection (Error Handling)', () => {
 			})
 		})
 	}
+
+	it('cancels a pending TCP dial without a late refusal error', async () => {
+		await startServer(() => {})
+		await new Promise<void>((resolve) => server.close(() => resolve()))
+
+		class TestConnection extends SMTPConnection {
+			get socket() {
+				return this.sock!
+			}
+		}
+		const conn = new TestConnection({ host: '127.0.0.1', port })
+		const connected = vi.fn()
+		conn.connect(connected)
+		const socketClosed = once(conn.socket, 'close') // rejects on a late socket error
+		conn.close()
+
+		await socketClosed
+		expect(connected).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ code: SMTPErrorStates.CONNECTIONCLOSED })
+		)
+	})
 
 	it('handles connection timeout', async () => {
 		// Server that accepts connection but sends nothing
