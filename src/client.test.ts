@@ -1,25 +1,77 @@
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, onTestFinished, vi } from 'vitest'
+import { Socket } from 'node:net'
+import { setImmediate } from 'node:timers/promises'
 import { Readable } from 'stream'
-import { SMTPClient, type MessageStack } from './client.js'
+import { SMTPClient } from './client.js'
 import { Message } from './message.js'
-import { DEFAULT_TIMEOUT, SMTPState } from './connection.js'
+import { SMTPErrorStates } from './error.js'
+
+// Script just the peer: the client still opens, greets and closes its own connection.
+function scriptedRelay(client: SMTPClient) {
+	function peer(socket: Socket) {
+		const write = vi.spyOn(socket, 'write').mockReturnValue(true)
+		const reply = (line: string) => socket.emit('data', `${line}\r\n`)
+		return {
+			write,
+			reply,
+			disconnect: () => socket.emit('end'),
+			greet(features = '250 hello') {
+				reply('220 ready')
+				reply(features)
+			},
+			async acceptMessage() {
+				reply('250 sender')
+				reply('250 recipient')
+				reply('354 continue')
+				await setImmediate() // Let the real message stream finish.
+				expect(write).toHaveBeenLastCalledWith('\r\n.\r\n')
+				reply('250 accepted')
+			},
+		}
+	}
+	const peers: ReturnType<typeof peer>[] = []
+	const dial = vi
+		.spyOn(Socket.prototype, 'connect')
+		.mockImplementation(function (this: Socket) {
+			peers.push(peer(this))
+			return this
+		})
+	onTestFinished(() => {
+		client.close()
+		dial.mockRestore()
+	})
+	return peers
+}
 
 describe('SMTPClient', () => {
-	it('client has a default connection timeout', () => {
-		const connectionOptions = {
-			user: 'username',
-			password: 'password',
-			host: '127.0.0.1',
-			port: 1234,
-			timeout: undefined as number | null | undefined,
+	it('does not expose its managed connection, even as the logger receiver', () => {
+		const logger = vi.fn()
+		const client = new SMTPClient({ logger })
+		scriptedRelay(client)
+		expect('smtp' in client).toBe(false)
+		client.send(new Message({ from: 'me', to: 'you', text: 'hi' }), vi.fn())
+		expect(logger).toHaveBeenCalled()
+		for (const receiver of logger.mock.contexts)
+			expect(receiver).toBeUndefined()
+	})
+
+	it('passes a DATA transfer, not its connection, to the message hook', async () => {
+		class ForwardingClient extends SMTPClient {
+			protected override _sendmessage(
+				...[stack, transfer]: Parameters<SMTPClient['_sendmessage']>
+			) {
+				expect(transfer).toBeDefined()
+				expect(transfer).not.toHaveProperty('smtp')
+				super._sendmessage(stack, transfer)
+			}
 		}
-		expect(new SMTPClient(connectionOptions).smtp.timeout).toBe(DEFAULT_TIMEOUT)
-
-		connectionOptions.timeout = null
-		expect(new SMTPClient(connectionOptions).smtp.timeout).toBe(DEFAULT_TIMEOUT)
-
-		connectionOptions.timeout = undefined
-		expect(new SMTPClient(connectionOptions).smtp.timeout).toBe(DEFAULT_TIMEOUT)
+		const client = new ForwardingClient({})
+		const peers = scriptedRelay(client)
+		const msg = new Message({ from: 'me', to: 'you', text: 'hi' })
+		const delivery = client.sendAsync(msg)
+		peers[0].greet()
+		await peers[0].acceptMessage()
+		await expect(delivery).resolves.toBe(msg)
 	})
 
 	it('client deduplicates recipients', () => {
@@ -104,11 +156,7 @@ describe('SMTPClient', () => {
 			'rejects an empty %s group before attempting a connection',
 			async (field) => {
 				const client = new SMTPClient({ host: '127.0.0.1' })
-				const connect = vi
-					.spyOn(client.smtp, 'connect')
-					.mockImplementation((callback) => {
-						callback(new Error('Unexpected SMTP connection'))
-					})
+				const peers = scriptedRelay(client)
 				const msg = new Message({
 					from: 'sender@origin.test',
 					[field]: 'Private:;',
@@ -118,12 +166,12 @@ describe('SMTPClient', () => {
 				await expect(client.sendAsync(msg)).rejects.toThrow(
 					'No recipients found in message'
 				)
-				expect(connect).not.toHaveBeenCalled()
+				expect(peers).toHaveLength(0)
 				expect(client.queue).toEqual([])
 			}
 		)
 
-		it('generates RCPT commands for BCC members with only empty visible groups', () => {
+		it('sends BCC group recipients with only empty visible groups and reports a rejected RCPT', async () => {
 			const client = new SMTPClient({ host: '127.0.0.1' })
 			const msg = new Message({
 				from: 'sender@origin.test',
@@ -131,21 +179,25 @@ describe('SMTPClient', () => {
 				cc: 'Review:;',
 				bcc: 'Archive: mira@delivery.test, otis@delivery.test;, archive@delivery.test',
 			})
-			const stack = client.createMessageStack(msg)
-			const command = vi
-				.spyOn(client.smtp, 'command')
-				.mockImplementation((_cmd, callback) => callback(null))
-			const data = vi.spyOn(client.smtp, 'data').mockImplementation(() => {})
-
-			// @ts-expect-error accessing protected method for transport-free command capture
-			client._sendrcpt(stack)
-
-			expect(command.mock.calls.map(([cmd]) => cmd)).toEqual([
-				'RCPT TO:<mira@delivery.test>',
-				'RCPT TO:<otis@delivery.test>',
-				'RCPT TO:<archive@delivery.test>',
+			const peers = scriptedRelay(client)
+			const delivery = client.sendAsync(msg)
+			const [relay] = peers
+			relay.greet()
+			relay.reply('250 sender')
+			relay.reply('250 recipient')
+			relay.reply('250 recipient')
+			expect(relay.write.mock.calls.slice(2)).toEqual([
+				['RCPT TO:<mira@delivery.test>\r\n'],
+				['RCPT TO:<otis@delivery.test>\r\n'],
+				['RCPT TO:<archive@delivery.test>\r\n'],
 			])
-			expect(data).toHaveBeenCalledOnce()
+			relay.reply('550 Recipient rejected')
+			expect(relay.write).toHaveBeenLastCalledWith('rset\r\n')
+			relay.reply('250 reset')
+			await expect(delivery).rejects.toMatchObject({
+				code: SMTPErrorStates.BADRESPONSE,
+				smtp: expect.stringContaining('550 Recipient rejected'),
+			})
 		})
 	})
 
@@ -312,20 +364,7 @@ describe('SMTPClient', () => {
 
 	it('client handles stream error during sending', async () => {
 		const client = new SMTPClient({ host: 'localhost' })
-		let currentState: 0 | 1 | 2 = SMTPState.NOTCONNECTED
-
-		client.smtp.state = () => currentState
-		client.smtp.connect = (cb) => {
-			currentState = SMTPState.CONNECTED
-			cb(null)
-		}
-		client.smtp.ehlo_or_helo_if_needed = (cb) => cb(null)
-		client.smtp.mail = (cb) => cb(null)
-		client.smtp.rcpt = (cb) => cb(null)
-		client.smtp.data = (cb) => cb(null)
-		client.smtp.message = () => {}
-		client.smtp.close = () => {}
-		client.smtp.login = (cb) => cb(null)
+		const peers = scriptedRelay(client)
 
 		const stream = new Readable({
 			read() {
@@ -340,25 +379,13 @@ describe('SMTPClient', () => {
 			attachment: { stream, name: 'fail.txt' },
 		})
 
-		await expect(client.sendAsync(msg)).rejects.toThrow('stream kaboom')
-	})
-
-	it('client handles SMTP command error', async () => {
-		const client = new SMTPClient({ host: 'localhost' })
-		let currentState: 0 | 1 | 2 = SMTPState.NOTCONNECTED
-
-		client.smtp.state = () => currentState
-		client.smtp.connect = (cb) => {
-			currentState = SMTPState.CONNECTED
-			cb(null)
-		}
-		client.smtp.ehlo_or_helo_if_needed = (cb) => cb(null)
-		client.smtp.mail = (cb) => cb(null)
-		client.smtp.rcpt = (cb) => cb(new Error('Recipient rejected'))
-		client.smtp.rset = (cb) => cb(null)
-
-		const msg = new Message({ from: 'me', to: 'you', text: 'hi' })
-		await expect(client.sendAsync(msg)).rejects.toThrow('Recipient rejected')
+		const delivery = client.sendAsync(msg)
+		const [relay] = peers
+		relay.greet()
+		relay.reply('250 sender')
+		relay.reply('250 recipient')
+		relay.reply('354 continue')
+		await expect(delivery).rejects.toThrow('stream kaboom')
 	})
 
 	it('throws if stack.to is invalid in _sendrcpt', () => {
@@ -379,34 +406,25 @@ describe('SMTPClient', () => {
 
 	it('keeps a retry queued when the login failure callback sends again', () => {
 		const client = new SMTPClient({ user: 'user', password: 'password' })
-		const error = new Error('Login failed')
-		let state: 0 | 1 | 2 = SMTPState.NOTCONNECTED
-		let failPendingLogin: () => void = () => {
-			throw new Error('No login pending')
-		}
-		client.smtp.state = () => state
-		client.smtp.connect = (callback) => {
-			state = SMTPState.CONNECTED
-			callback(null)
-		}
-		client.smtp.login = (callback) => {
-			failPendingLogin = () => {
-				state = SMTPState.NOTCONNECTED
-				callback(error)
-			}
-		}
-
+		const peers = scriptedRelay(client)
 		const msg = new Message({ from: 'me', to: 'you', text: 'hi' })
-		const onRetry = vi.fn()
-		const onFirstSend = vi
-			.fn()
-			.mockImplementationOnce(() => client.send(msg, onRetry))
-		client.send(msg, onFirstSend)
-		failPendingLogin()
-		failPendingLogin()
-
-		expect(onFirstSend).toHaveBeenCalledExactlyOnceWith(error, msg)
-		expect(onRetry).toHaveBeenCalledExactlyOnceWith(error, msg)
+		const retry = vi.fn()
+		const first = vi.fn(() => client.send(msg, retry))
+		client.send(msg, first)
+		expect(peers).toHaveLength(1)
+		for (let i = 0; i < 2; i++) {
+			peers[i].greet('250 AUTH PLAIN')
+			expect(peers[i].write).toHaveBeenLastCalledWith(
+				expect.stringMatching(/^AUTH PLAIN /i)
+			)
+			expect(retry).not.toHaveBeenCalled()
+			peers[i].reply('535 login failed')
+		}
+		const failed = expect.objectContaining({ code: SMTPErrorStates.AUTHFAILED })
+		expect(first).toHaveBeenCalledExactlyOnceWith(failed, msg)
+		expect(retry).toHaveBeenCalledExactlyOnceWith(failed, msg)
+		expect(first).toHaveBeenCalledBefore(retry)
+		expect(peers).toHaveLength(2)
 	})
 
 	it('sendAsync rejects if _canMakeMessage fails', async () => {
@@ -421,193 +439,76 @@ describe('SMTPClient', () => {
 		).rejects.toThrow('message is not a valid Message instance')
 	})
 
-	it('client clears poll timer on new send', async () => {
-		const client = new SMTPClient({ host: 'localhost' })
-
-		// @ts-expect-error mocking internals
-		client.ready = true
-		// @ts-expect-error mocking internals
-		client._connect = (stack) => {
-			// @ts-expect-error mocking internals
-			client.ready = true
-			// @ts-expect-error mocking internals
-			client._sendmail(stack)
-		}
-		// @ts-expect-error mocking internals
-		client._sendmail = (stack) => {
-			// @ts-expect-error mocking internals
-			client._senddone(null, stack)
-		}
-		client.smtp.state = () => SMTPState.CONNECTED
-
-		const msg = new Message({ from: 'me', to: 'you', text: 'hi' })
-
-		// First send
-		await client.sendAsync(msg)
-		// Timer should be set in _poll now because queue is empty
-		// @ts-expect-error accessing protected
-		const firstTimer = client.timer
-		expect(firstTimer).not.toBeNull()
-
-		const spy = vi.spyOn(global, 'clearTimeout')
-
-		// Second send immediately
-		await client.sendAsync(msg)
-		// Should clear previous timer
-		expect(spy).toHaveBeenCalledWith(firstTimer)
-
-		spy.mockRestore()
-	})
-
-	it('does not send idle QUIT when a send callback starts another message', () => {
-		class TestClient extends SMTPClient {
-			protected override ready = true
-			private activeMessage?: MessageStack
-
-			protected override _sendmail(stack: MessageStack) {
-				this.sending = true
-				this.activeMessage = stack
-			}
-
-			finishSend() {
-				const stack = this.activeMessage
-				if (!stack) throw new Error('No message is sending')
-				this.activeMessage = undefined
-				this._senddone(null, stack)
-			}
-		}
-
-		vi.useFakeTimers()
-		try {
-			const client = new TestClient({ host: 'localhost' })
-			vi.spyOn(client.smtp, 'state').mockReturnValue(SMTPState.CONNECTED)
-			const quit = vi.spyOn(client.smtp, 'quit').mockImplementation(() => {})
+	it.each(['from a callback', 'while idle'])(
+		'does not send idle QUIT over another message sent %s',
+		async (when) => {
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+			onTestFinished(() => {
+				vi.useRealTimers()
+			})
+			const client = new SMTPClient({})
+			const peers = scriptedRelay(client)
 			const message = new Message({ from: 'me', to: 'you', text: 'hi' })
-			const onSecondSend = vi.fn()
-
-			client.send(message, () => client.send(message, onSecondSend))
-			client.finishSend()
+			const onSecond = vi.fn()
+			client.send(message, () => {
+				if (when === 'from a callback') client.send(message, onSecond)
+			})
+			const [relay] = peers
+			relay.greet()
+			await relay.acceptMessage()
+			if (when === 'while idle') client.send(message, onSecond)
 			vi.advanceTimersByTime(1000)
-			expect(quit).not.toHaveBeenCalled()
-
-			client.finishSend()
-			expect(onSecondSend).toHaveBeenCalledExactlyOnceWith(null, message)
+			expect(relay.write).not.toHaveBeenCalledWith('quit\r\n')
+			await relay.acceptMessage()
+			expect(onSecond).toHaveBeenCalledExactlyOnceWith(null, message)
 			vi.advanceTimersByTime(999)
-			expect(quit).not.toHaveBeenCalled()
+			expect(relay.write).not.toHaveBeenCalledWith('quit\r\n')
 			vi.advanceTimersByTime(1)
-			expect(quit).toHaveBeenCalledTimes(1)
-		} finally {
-			vi.useRealTimers()
+			expect(relay.write).toHaveBeenLastCalledWith('quit\r\n')
 		}
-	})
+	)
 
 	it.each(['relay reply', 'explicit close', 'relay disconnect'])(
 		'resumes queued mail after idle QUIT ends with %s',
 		async (shutdown) => {
-			class TestClient extends SMTPClient {
-				protected override ready = true
-				protected override _sendmail(stack: MessageStack) {
-					this._senddone(null, stack)
-				}
-			}
-
-			vi.useFakeTimers()
-			try {
-				const client = new TestClient({ host: 'localhost' })
-				let state: ReturnType<SMTPClient['smtp']['state']> = SMTPState.CONNECTED
-				vi.spyOn(client.smtp, 'state').mockImplementation(() => state)
-				const close = client.smtp.close.bind(client.smtp)
-				vi.spyOn(client.smtp, 'close').mockImplementation(() => {
-					state = SMTPState.NOTCONNECTED
-					close()
-				})
-				const connect = vi
-					.spyOn(client.smtp, 'connect')
-					.mockImplementation((done) => {
-						state = SMTPState.CONNECTED
-						done(null)
-					})
-				vi.spyOn(client.smtp, 'ehlo_or_helo_if_needed').mockImplementation(
-					(done) => done(null)
-				)
-				let replyToQuit: (err?: Error | null) => void = () => {
-					throw new Error('No QUIT pending')
-				}
-				const quit = vi
-					.spyOn(client.smtp, 'command')
-					.mockImplementation((command, done) => {
-						expect(command).toBe('quit')
-						replyToQuit = done
-					})
-				const message = new Message({ from: 'me', to: 'you', text: 'hi' })
-				await client.sendAsync(message)
-				vi.advanceTimersByTime(1000)
-				expect(quit).toHaveBeenCalledTimes(1)
-
-				const onQueuedSend = vi.fn()
-				const sendDuringQuit = () => client.send(message, onQueuedSend)
-				if (shutdown === 'relay disconnect') {
-					client.smtp.once('close', sendDuringQuit)
-				} else {
-					sendDuringQuit()
-				}
-				expect(onQueuedSend).not.toHaveBeenCalled()
-				expect(connect).not.toHaveBeenCalled()
-
-				if (shutdown === 'relay reply') {
-					replyToQuit(null)
-				} else {
-					client.smtp.close()
-					if (shutdown === 'relay disconnect') {
-						expect(connect).not.toHaveBeenCalled()
-						replyToQuit(new Error('Relay disconnected'))
-					}
-				}
-
-				expect(connect).not.toHaveBeenCalled()
-				await Promise.resolve()
-				expect(connect).toHaveBeenCalledTimes(1)
-				expect(onQueuedSend).toHaveBeenCalledExactlyOnceWith(null, message)
-			} finally {
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+			onTestFinished(() => {
 				vi.useRealTimers()
-			}
+			})
+			const message = new Message({ from: 'me', to: 'you', text: 'hi' })
+			const onQueued = vi.fn()
+			const client = new SMTPClient({
+				logger(entry) {
+					if (
+						shutdown === 'relay disconnect' &&
+						entry === 'smtp connection destroyed!'
+					)
+						client.send(message, onQueued)
+				},
+			})
+			const peers = scriptedRelay(client)
+			const delivery = client.sendAsync(message)
+			const [relay] = peers
+			relay.greet()
+			await relay.acceptMessage()
+			await delivery
+			vi.advanceTimersByTime(1000)
+			expect(relay.write).toHaveBeenLastCalledWith('quit\r\n')
+			if (shutdown !== 'relay disconnect') client.send(message, onQueued)
+			if (shutdown === 'relay reply') relay.reply('221 bye')
+			else if (shutdown === 'explicit close') client.close()
+			else relay.disconnect()
+
+			// Don't reconnect inside the old QUIT callback or the close logger.
+			expect(peers).toHaveLength(1)
+			expect(onQueued).not.toHaveBeenCalled()
+			await Promise.resolve()
+			expect(peers).toHaveLength(2)
+			peers[1].greet()
+			await peers[1].acceptMessage()
+			expect(onQueued).toHaveBeenCalledExactlyOnceWith(null, message)
+			client.close()
+			expect(vi.getTimerCount()).toBe(0)
 		}
 	)
-
-	it('client clears poll timer when connection is closed', async () => {
-		const client = new SMTPClient({ host: 'localhost' })
-
-		// @ts-expect-error mocking internals
-		client.ready = true
-		// @ts-expect-error mocking internals
-		client._connect = (stack) => {
-			// @ts-expect-error mocking internals
-			client.ready = true
-			// @ts-expect-error mocking internals
-			client._sendmail(stack)
-		}
-		// @ts-expect-error mocking internals
-		client._sendmail = (stack) => {
-			// @ts-expect-error mocking internals
-			client._senddone(null, stack)
-		}
-		client.smtp.state = () => SMTPState.CONNECTED
-
-		const msg = new Message({
-			from: 'me@example.com',
-			to: 'you@example.com',
-			text: 'hi',
-		})
-
-		await client.sendAsync(msg)
-		// Now queue is empty, and client.timer should be set:
-		// @ts-expect-error accessing protected
-		expect(client.timer).not.toBeNull()
-
-		// When connection is closed manually, the timer should be cleared
-		client.smtp.close()
-
-		// @ts-expect-error accessing protected
-		expect(client.timer).toBeNull()
-	})
 })

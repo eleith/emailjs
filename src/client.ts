@@ -26,33 +26,17 @@ export interface MessageStack {
 	bcc: string[]
 }
 
-function isUnsupportedAuthError(err: Error) {
-	return (
-		err instanceof SMTPError && err.code === SMTPErrorStates.AUTHNOTSUPPORTED
-	)
-}
-
-function shouldCloseSetupSessionWhenIdle(err: Error) {
-	return (
-		err instanceof SMTPError &&
-		(err.code === SMTPErrorStates.AUTHFAILED ||
-			err.code === SMTPErrorStates.BADRESPONSE)
-	)
-}
-
 export class SMTPClient {
-	public readonly smtp: SMTPConnection
+	readonly #smtp: SMTPConnection
 	public readonly queue: MessageStack[] = []
 
 	protected sending = false
-	protected ready = false
 	protected timer: NodeJS.Timeout | null = null
 	private waitingForQuitToFinish = false
-	private retiringSetupSession = false
 
 	constructor(server: Partial<SMTPConnectionOptions>) {
-		this.smtp = new SMTPConnection(server)
-		this.smtp.on('close', () => {
+		this.#smtp = new SMTPConnection(server)
+		this.#smtp.on('close', () => {
 			if (this.timer != null) {
 				clearTimeout(this.timer)
 				this.timer = null
@@ -63,7 +47,7 @@ export class SMTPClient {
 
 	/** Close the current connection. A later send reconnects automatically. */
 	public close(): void {
-		this.smtp.close()
+		this.#smtp.close()
 	}
 
 	public send<T extends Message | MessageHeaders>(
@@ -167,26 +151,19 @@ export class SMTPClient {
 	}
 
 	protected _poll() {
-		if (
-			this.sending ||
-			this.waitingForQuitToFinish ||
-			this.retiringSetupSession
-		)
-			return
+		if (this.sending || this.waitingForQuitToFinish) return
 
 		if (this.timer != null) {
 			clearTimeout(this.timer)
 		}
 
-		const state = this.smtp.state()
+		// Setup owns a delivery until it succeeds or closes the connection.
+		// An idle, connected client therefore already has a prepared session.
+		const state = this.#smtp.state()
 		if (this.queue.length) {
-			const needsConnection = state === SMTPState.NOTCONNECTED
-			const canReuseConnection = state === SMTPState.CONNECTED && this.ready
-			if (!needsConnection && !canReuseConnection) return
-
 			const delivery = this.queue.shift()!
 			this.sending = true
-			if (needsConnection) this._connect(delivery)
+			if (state === SMTPState.NOTCONNECTED) this._connect(delivery)
 			else this._sendmail(delivery)
 		}
 		// Give new mail one second to arrive before closing an idle connection.
@@ -194,20 +171,18 @@ export class SMTPClient {
 			this.timer = setTimeout(() => {
 				this.timer = null
 				this.waitingForQuitToFinish = true
-				this.ready = false
-				this.smtp.quit()
+				this.#smtp.quit()
 			}, 1000)
 		}
 	}
 
 	protected _connect(stack: MessageStack) {
-		this.ready = false
-		this.smtp.connect((err) => {
+		this.#smtp.connect((err) => {
 			if (err) return this._senddone(err, stack)
-			const session = getSession(this.smtp)
+			const session = getSession(this.#smtp)
 			const done = (err?: Error | null) => this.finishSetup(stack, session, err)
-			if (this.smtp.authorized()) this.smtp.ehlo_or_helo_if_needed(done)
-			else this.smtp.login(done)
+			if (this.#smtp.authorized()) this.#smtp.ehlo_or_helo_if_needed(done)
+			else this.#smtp.login(done)
 		})
 	}
 
@@ -216,34 +191,20 @@ export class SMTPClient {
 		session: SmtpSession | undefined,
 		err?: Error | null
 	) {
-		if (!err) {
-			if (
-				session !== getSession(this.smtp) ||
-				this.smtp.state() !== SMTPState.CONNECTED
-			)
-				return this._senddone(
-					SMTPError.create(
-						'connection closed during setup',
-						SMTPErrorStates.CONNECTIONCLOSED
-					),
-					stack
-				)
-			this.ready = true
-			return this._sendmail(stack)
-		}
-
-		if (isUnsupportedAuthError(err)) session?.close()
-		if (!session || !shouldCloseSetupSessionWhenIdle(err))
+		if (err) {
+			// Discard failed setup before releasing this delivery to its caller.
+			session?.close()
 			return this._senddone(err, stack)
-		this.retiringSetupSession = true
-		try {
-			this._senddone(err, stack)
-		} finally {
-			session.closeWhenIdle(() => {
-				this.retiringSetupSession = false
-				this._poll()
-			})
 		}
+		if (session !== getSession(this.#smtp))
+			return this._senddone(
+				SMTPError.create(
+					'connection closed during setup',
+					SMTPErrorStates.CONNECTIONCLOSED
+				),
+				stack
+			)
+		this._sendmail(stack)
 	}
 
 	protected _canMakeMessage(msg: MessageHeaders) {
@@ -276,10 +237,10 @@ export class SMTPClient {
 	}
 
 	protected _sendsmtp(stack: MessageStack, next: (msg: MessageStack) => void) {
-		const session = getSession(this.smtp)
+		const session = getSession(this.#smtp)
 		return (err?: Error | null) => {
 			// Never continue or reset an envelope on a replacement connection.
-			if (session !== getSession(this.smtp)) {
+			if (session !== getSession(this.#smtp)) {
 				return this._senddone(
 					err ??
 						SMTPError.create(
@@ -294,14 +255,14 @@ export class SMTPClient {
 			} else {
 				// if we snag on SMTP commands, call done, passing the error
 				// but first reset SMTP state so queue can continue polling
-				this.smtp.rset(() => this._senddone(err as Error, stack))
+				this.#smtp.rset(() => this._senddone(err as Error, stack))
 			}
 		}
 	}
 
 	protected _sendmail(stack: MessageStack) {
 		const from = stack.returnPath || stack.from
-		this.smtp.mail(this._sendsmtp(stack, this._sendrcpt), '<' + from + '>')
+		this.#smtp.mail(this._sendsmtp(stack, this._sendrcpt), '<' + from + '>')
 	}
 
 	protected _sendrcpt(stack: MessageStack) {
@@ -310,14 +271,14 @@ export class SMTPClient {
 		}
 
 		const to = stack.to.shift()?.address
-		this.smtp.rcpt(
+		this.#smtp.rcpt(
 			this._sendsmtp(stack, stack.to.length ? this._sendrcpt : this._senddata),
 			`<${to}>`
 		)
 	}
 
 	protected _senddata(stack: MessageStack) {
-		const transfer = this.smtp.captureDataTransfer()
+		const transfer = this.#smtp.captureDataTransfer()
 		transfer.open((err) => {
 			if (err) this._senddone(err, stack)
 			else this._sendmessage(stack, transfer)
@@ -326,7 +287,7 @@ export class SMTPClient {
 
 	protected _sendmessage(
 		stack: MessageStack,
-		transfer = this.smtp.captureDataTransfer()
+		transfer = this.#smtp.captureDataTransfer()
 	) {
 		transfer.stream(
 			(body) => {
@@ -341,7 +302,10 @@ export class SMTPClient {
 
 	protected _senddone(err: Error | null | undefined, stack: MessageStack) {
 		this.sending = false
-		stack.callback(err || null, stack.message)
-		this._poll()
+		try {
+			stack.callback(err || null, stack.message)
+		} finally {
+			this._poll()
+		}
 	}
 }

@@ -390,6 +390,26 @@ it('reports a socket retired by the send logger without leaving a reply listener
 	expect(done).toHaveBeenCalledExactlyOnceWith(expect.any(Error))
 })
 
+it('fails a greylisted command instead of retrying it on a replacement socket', () => {
+	vi.useFakeTimers()
+	onTestFinished(() => {
+		vi.useRealTimers()
+	})
+	const conn = new TestConnection()
+	const original = createScriptedPeer()
+	conn.attach(original.socket)
+	const done = vi.fn()
+	conn.command('noop', done)
+	original.reply('451', 'greylisted')
+	expect(done).not.toHaveBeenCalled()
+	conn.close(true)
+	const replacement = createScriptedPeer()
+	conn.attach(replacement.socket)
+	vi.runAllTimers()
+	expect(done).toHaveBeenCalledExactlyOnceWith(closed)
+	expect(replacement.write).not.toHaveBeenCalled()
+})
+
 it('never writes an AUTH retry to a replacement socket', () => {
 	vi.useFakeTimers()
 	onTestFinished(() => {

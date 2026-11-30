@@ -2,22 +2,40 @@ import { Socket } from 'node:net'
 import { Stream } from 'node:stream'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { SMTPClient } from './client.js'
-import { SMTPState } from './connection.js'
 import { SMTPErrorStates } from './error.js'
 import { Message } from './message.js'
 
-type DataReplacement = 'continue' | 'accepted' | 'rejected' | 'registration'
+const ehlo = 'ehlo client.test\r\n'
+const mail = [ehlo, 'mail FROM:<original@example.test>\r\n']
+const envelope = [...mail, 'RCPT TO:<recipient@example.test>\r\n']
+const data = [...envelope, 'data\r\n']
+const dot = '\r\n.\r\n'
+const submitted = [...data, 'original body', dot]
 
-// Only the TCP dial/write and the MIME producer are controlled. Feed wire
-// replies through the real monitor so logger re-entry has its normal timing.
-function startMail(replaceOn?: DataReplacement | 'sender') {
-	function peer(socket: Socket) {
-		return {
-			socket,
-			write: vi.spyOn(socket, 'write').mockReturnValue(true),
-			reply: (line: string) => socket.emit('data', `${line}\r\n`),
-		}
+function peer(socket: Socket) {
+	const write = vi.spyOn(socket, 'write').mockReturnValue(true)
+	return {
+		lines: () => write.mock.calls.map(([line]) => line),
+		reply: (line: string) => socket.emit('data', `${line}\r\n`),
 	}
+}
+
+function delivery(name: string) {
+	const message = new Message({
+		from: `${name}@example.test`,
+		to: 'recipient@example.test',
+		text: 'body',
+	})
+	const stream = new Stream()
+	vi.spyOn(message, 'stream').mockReturnValue(
+		stream as ReturnType<Message['stream']>
+	)
+	return { message, stream, done: vi.fn() }
+}
+
+// Only the TCP dial/write and MIME producers are controlled. The client must
+// open B itself, by settling A and polling its already queued second message.
+function startMail(closeOn?: string) {
 	const peers: ReturnType<typeof peer>[] = []
 	const dial = vi
 		.spyOn(Socket.prototype, 'connect')
@@ -29,70 +47,90 @@ function startMail(replaceOn?: DataReplacement | 'sender') {
 		domain: 'client.test',
 		logger(entry) {
 			if (
-				replaceOn &&
-				typeof entry === 'object' &&
-				entry &&
-				'message' in entry &&
-				entry.message === replaceOn
-			)
-				replace()
+				closeOn &&
+				(entry === closeOn ||
+					(typeof entry === 'object' &&
+						entry &&
+						'message' in entry &&
+						entry.message === closeOn))
+			) {
+				closeOn = undefined
+				client.close()
+			}
 		},
 	})
 	onTestFinished(() => {
-		client.smtp.close(true)
+		client.close()
 		dial.mockRestore()
 	})
-	function replace() {
-		client.smtp.close(true)
-		client.smtp.connect(vi.fn())
-		peers[1].reply('220 replacement')
-	}
-	const message = new Message({
-		from: 'a@example.test',
-		to: 'b@example.test',
-		text: 'body',
-	})
-	const stream = new Stream()
-	vi.spyOn(message, 'stream').mockReturnValue(
-		stream as ReturnType<Message['stream']>
-	)
-	if (replaceOn === 'registration')
-		client.smtp.once('newListener', (name) => {
-			if (name === 'close') replace()
-		})
-	const done = vi.fn()
-	client.send(message, done)
+	const first = delivery('original')
+	const next = delivery('next')
+	client.send(first.message, first.done)
+	client.send(next.message, next.done)
+	expect(peers).toHaveLength(1)
 	const [a] = peers
 	a.reply('220 original')
 	a.reply('250 greeting')
-	expect(a.write.mock.calls).toEqual([
-		['ehlo client.test\r\n'],
-		['mail FROM:<a@example.test>\r\n'],
-	])
-	function expectReplacementUntouched() {
-		expect.soft(peers[1].write).not.toHaveBeenCalled()
-		expect.soft(client.smtp.state()).toBe(SMTPState.CONNECTED)
+	expect(a.lines()).toEqual(mail)
+
+	function acceptNext(
+		b: ReturnType<typeof peer>,
+		wire: string[],
+		whileNextPending?: () => void
+	) {
+		expect(first.done).toHaveBeenCalledTimes(1)
+		const nextMail = [...wire, 'mail FROM:<next@example.test>\r\n']
+		expect(b.lines()).toEqual(nextMail)
+		whileNextPending?.()
+		expect(b.lines()).toEqual(nextMail)
+		b.reply('250 next sender')
+		b.reply('250 next recipient')
+		b.reply('354 next body')
+		next.stream.emit('data', 'next body')
+		next.stream.emit('end')
+		expect(next.done).not.toHaveBeenCalled()
+		b.reply('250 next accepted')
+		expect(next.done).toHaveBeenCalledExactlyOnceWith(null, next.message)
+		expect(b.lines()).toEqual([
+			...nextMail,
+			'RCPT TO:<recipient@example.test>\r\n',
+			'data\r\n',
+			'next body',
+			dot,
+		])
 	}
-	return {
-		a,
-		stream,
-		replace,
-		expectReplacementUntouched,
-		done,
-		message,
-		queue: client.queue,
+	async function finishNext(
+		originalWire: string[],
+		whileNextPending?: () => void
+	) {
+		// Close settles the original command in a microtask, then B may connect.
+		await Promise.resolve()
+		expect(peers).toHaveLength(2)
+		const b = peers[1]
+		expect(b.lines()).toEqual([])
+		b.reply('220 replacement')
+		b.reply('250 greeting')
+		acceptNext(b, [ehlo], whileNextPending)
+		expect(a.lines()).toEqual(originalWire)
 	}
+	return { client, a, ...first, acceptNext, finishNext }
 }
 
-function startDelivery(replaceOn?: DataReplacement) {
-	const d = startMail(replaceOn)
+function startDelivery(closeOn?: string) {
+	const d = startMail(closeOn)
 	d.a.reply('250 sender')
 	d.a.reply('250 recipient')
-	expect(d.a.write.mock.calls.slice(2)).toEqual([
-		['RCPT TO:<b@example.test>\r\n'],
-		...(replaceOn === 'registration' ? [] : [['data\r\n']]),
-	])
-	if (replaceOn !== 'registration') d.a.reply('354 continue')
+	expect(d.a.lines()).toEqual(data)
+	d.a.reply('354 continue')
+	return d
+}
+
+function submit(closeOn?: string) {
+	const d = startDelivery(closeOn)
+	d.stream.emit('data', 'original body')
+	d.stream.emit('end')
+	expect(d.a.lines()).toEqual(submitted)
+	expect(d.done).not.toHaveBeenCalled()
 	return d
 }
 
@@ -106,11 +144,11 @@ it.each([
 		},
 	],
 ] as const)(
-	'does not send RCPT or RSET on a session installed while logging MAIL reply "%s"',
-	(reply, error) => {
+	'does not send RCPT or RSET after close in the MAIL reply logger (%s)',
+	async (reply, error) => {
 		const d = startMail('sender')
 		d.a.reply(reply)
-		d.expectReplacementUntouched()
+		await d.finishNext(mail)
 		expect(d.done).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining(error),
 			d.message
@@ -118,93 +156,93 @@ it.each([
 	}
 )
 
-it('does not issue DATA if listener registration replaces the socket', () => {
-	const d = startDelivery('registration')
-	d.expectReplacementUntouched()
+it('ignores a late MAIL reply on A while B is waiting for its sender reply', async () => {
+	const d = startMail()
+	d.client.close()
+	await d.finishNext(mail, () => d.a.reply('250 late sender'))
+	expect(d.done).toHaveBeenCalledExactlyOnceWith(expect.any(Error), d.message)
+})
+
+it('does not issue DATA after its command logger closes the socket before the write', async () => {
+	const d = startMail('data\r\n')
+	d.a.reply('250 sender')
+	d.a.reply('250 recipient')
+	await d.finishNext(envelope)
 	expect(d.done).toHaveBeenCalledExactlyOnceWith(expect.any(Error), d.message)
 })
 
 it.each(['after 354', 'in the 354 logger'] as const)(
-	'does not transfer a stale chunk or terminator to a session installed %s',
-	(when) => {
+	'does not transfer a stale chunk or terminator after close %s',
+	async (when) => {
 		const d = startDelivery(when === 'after 354' ? undefined : 'continue')
-		if (when === 'after 354') d.replace()
-		d.stream.emit('data', 'old body')
-		d.stream.emit('end')
-		d.expectReplacementUntouched()
+		if (when === 'after 354') d.client.close()
+		// The producer can race close notification, then emit again while B is active.
+		d.stream.emit('data', 'chunk immediately after close')
+		await d.finishNext(data, () => {
+			d.stream.emit('data', 'old body')
+			d.stream.emit('end')
+		})
 		expect(d.done).toHaveBeenCalledExactlyOnceWith(expect.any(Error), d.message)
 	}
 )
 
-it('does not write the terminator after replacement between the last chunk and end', () => {
+it('does not write the terminator after close between the last chunk and end', async () => {
 	const d = startDelivery()
 	d.stream.emit('data', 'last chunk')
-	expect(d.a.write).toHaveBeenLastCalledWith('last chunk')
-	d.replace()
+	d.client.close()
 	d.stream.emit('end')
-	expect(d.a.write).not.toHaveBeenCalledWith('\r\n.\r\n')
-	d.expectReplacementUntouched()
+	await d.finishNext([...data, 'last chunk'])
 	expect(d.done).toHaveBeenCalledExactlyOnceWith(expect.any(Error), d.message)
 })
 
-it('does not close the replacement when the original message stream fails', () => {
+it('reports the original stream failure without closing the next connection', async () => {
 	const d = startDelivery()
-	d.replace()
+	d.client.close()
 	const error = new Error('source failed')
 	d.stream.emit('error', error)
-	d.expectReplacementUntouched()
+	await d.finishNext(data, () =>
+		d.stream.emit('error', new Error('late error'))
+	)
 	expect(d.done).toHaveBeenCalledExactlyOnceWith(error, d.message)
 	expect(d.done.mock.calls[0][0]).toBe(error)
 })
 
 it('fails once without replay when the socket closes after the dot but before acceptance', async () => {
-	const d = startDelivery()
-	d.stream.emit('data', 'original body')
-	d.stream.emit('end')
-	expect(d.a.write).toHaveBeenLastCalledWith('\r\n.\r\n')
-	d.replace()
-	await Promise.resolve()
+	const d = submit()
+	d.client.close()
+	await d.finishNext(submitted, () => {
+		d.stream.emit('error', new Error('late stream error'))
+		d.a.reply('250 late')
+	})
 	expect(d.done).toHaveBeenCalledExactlyOnceWith(expect.any(Error), d.message)
-	d.stream.emit('error', new Error('late stream error'))
-	d.a.reply('250 late')
-	expect(d.done).toHaveBeenCalledTimes(1)
-	expect(d.queue).toHaveLength(0)
-	d.expectReplacementUntouched()
 })
 
-it('preserves acceptance when the final 250 logger replaces the session', () => {
-	const d = startDelivery('accepted')
-	d.stream.emit('data', 'original body')
-	d.stream.emit('end')
-	expect(d.a.write.mock.calls.slice(-2)).toEqual([
-		['original body'],
-		['\r\n.\r\n'],
-	])
-	expect(d.done).not.toHaveBeenCalled()
+it('preserves acceptance when the final 250 logger closes the session', async () => {
+	const d = submit('accepted')
 	d.a.reply('250 accepted')
-	d.expectReplacementUntouched()
+	await d.finishNext(submitted)
 	expect(d.done).toHaveBeenCalledExactlyOnceWith(null, d.message)
 })
 
-it.each(['attached', 'replaced', 'replaced during RSET'] as const)(
+it.each(['attached', 'closed', 'closed during RSET'] as const)(
 	'preserves final 550 and resets only an attached original session (%s)',
 	async (session) => {
-		const d = startDelivery(session === 'replaced' ? 'rejected' : undefined)
-		d.stream.emit('data', 'original body')
-		d.stream.emit('end')
-		expect(d.a.write).toHaveBeenLastCalledWith('\r\n.\r\n')
-		const beforeReply = d.a.write.mock.calls.length
+		const d = submit(session === 'closed' ? 'rejected' : undefined)
 		d.a.reply('550 rejected')
-		if (session !== 'replaced') {
-			expect(d.a.write.mock.calls.slice(beforeReply)).toEqual([['rset\r\n']])
-			expect(d.done).not.toHaveBeenCalled()
-			if (session === 'replaced during RSET') d.replace()
-			else d.a.reply('250 reset')
+		if (session === 'closed') {
+			await d.finishNext(submitted)
 		} else {
-			expect(d.a.write.mock.calls.slice(beforeReply)).toEqual([])
+			const reset = [...submitted, 'rset\r\n']
+			expect(d.a.lines()).toEqual(reset)
+			expect(d.done).not.toHaveBeenCalled()
+			if (session === 'closed during RSET') {
+				d.client.close()
+				await d.finishNext(reset, () => d.a.reply('250 late reset'))
+			} else {
+				d.a.reply('250 reset')
+				d.acceptNext(d.a, reset)
+			}
 		}
-		await Promise.resolve()
-		if (session !== 'attached') d.expectReplacementUntouched()
 		expect(d.done).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({
 				code: SMTPErrorStates.BADRESPONSE,

@@ -38,7 +38,6 @@ export class SmtpTransport {
 	}
 	private readonly pendingReplyHandlers = new Set<ReplyHandler>()
 	private pendingOperations = 0
-	private finishCleanup?: () => void
 
 	private get idle() {
 		return this.pendingReplyHandlers.size === 0 && this.pendingOperations === 0
@@ -49,7 +48,6 @@ export class SmtpTransport {
 		this.pendingOperations++
 		return () => {
 			this.pendingOperations--
-			if (this.idle) this.finishCleanup?.()
 		}
 	}
 
@@ -75,11 +73,7 @@ export class SmtpTransport {
 	waitForReply(handler: ReplyHandler, canWait = () => this.isAttached(this)) {
 		const completeOnce: ReplyHandler = (err, ...rest) => {
 			if (!this.pendingReplyHandlers.delete(completeOnce)) return
-			try {
-				handler(err, ...rest)
-			} finally {
-				if (this.idle) this.finishCleanup?.()
-			}
+			handler(err, ...rest)
 		}
 		this.pauseGreetingWhile(() => this.socket.once('response', completeOnce))
 		// A newListener hook may have closed this socket or sent a command.
@@ -118,23 +112,6 @@ export class SmtpTransport {
 		if (!this.isAttached(this)) return
 		this.writeCount++
 		this.socket.write(data)
-	}
-
-	// Called once by the client whose setup failed, never by a direct login.
-	whenIdle(done: () => void) {
-		if (this.idle) return done()
-		const finish = () => {
-			this.finishCleanup = undefined
-			this.socket.off('close', onClose)
-			done()
-		}
-		const onClose = () => {
-			// A detached socket can't receive another reply, but its operation
-			// can still owe the caller a timer or handshake callback.
-			if (!this.pendingOperations) finish()
-		}
-		this.finishCleanup = finish
-		this.socket.once('close', onClose)
 	}
 
 	trySendRequest(

@@ -103,17 +103,14 @@ async function send(headers: Partial<MessageHeaders>) {
 describe('Message Integration', () => {
 	beforeAll(async () => {
 		return new Promise<void>((resolve) => {
-			server.listen(port, '127.0.0.1', () => {
-				client.smtp['sock']?.on('error', () => {})
-				resolve()
-			})
+			server.listen(port, '127.0.0.1', resolve)
 		})
 	})
 
 	afterAll(async () => {
 		return new Promise<void>((resolve) => {
 			// Close client connection first
-			client.smtp.close()
+			client.close()
 			server.close(() => resolve())
 		})
 	})
