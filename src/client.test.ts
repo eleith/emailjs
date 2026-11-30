@@ -388,14 +388,6 @@ describe('SMTPClient', () => {
 		await expect(delivery).rejects.toThrow('stream kaboom')
 	})
 
-	it('throws if stack.to is invalid in _sendrcpt', () => {
-		const client = new SMTPClient({ host: 'localhost' })
-		// @ts-expect-error testing invalid input
-		expect(() => client._sendrcpt({ to: null })).toThrow(
-			'stack.to must be array'
-		)
-	})
-
 	it('client creates message stack with default callback', () => {
 		const client = new SMTPClient({ host: 'localhost' })
 		const msg = new Message({ from: 'me@example.com', to: 'you@example.com' })

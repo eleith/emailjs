@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - Removed `client.smtp`. Use `client.close()` for cleanup or create a separate `SMTPConnection` to issue SMTP commands directly.
 - Failed setup now closes the connection before invoking the send callback. `SMTPClient` subclasses no longer have a `ready` flag.
 - SMTP loggers receive entries without the connection bound as `this`.
+- Removed the protected `_sendsmtp` and `_sendrcpt` hooks. Subclasses calling `super._senddata` must forward the supplied DATA transfer.
 
 ## [5.0.6] - 2026-11-30
 
