@@ -140,7 +140,8 @@ be used methods
 
 ### `new SMTPClient(options)`
 
-Create a new client instance to connect to your SMTP server.
+`SMTPClient` queues messages and manages its own connection. To issue SMTP
+commands directly, create a separate `SMTPConnection`.
 
 ```javascript
 const options = {
@@ -148,12 +149,11 @@ const options = {
 	password: 'your-password', // 🤫 Password for logging into SMTP
 	host: 'smtp.your-email.com', // 🌐 SMTP server host (defaults to 'localhost')
 	port: 587, // 🔌 SMTP port (defaults: 25 unencrypted, 465 SSL, 587 TLS)
-	ssl: true, // 🔒 Boolean or object for immediate SSL connection
+	ssl: false, // 🔒 Use true or an options object for TLS on connect instead of STARTTLS
 	tls: true, // 🔐 Boolean or object (see typescript types) to initiate STARTTLS
 	timeout: 5000, // ⏳ Max milliseconds to wait for SMTP responses
 	domain: 'your-domain.com', // 🏠 Domain to greet SMTP with (defaults to os.hostname)
 	authentication: ['PLAIN', 'LOGIN'], // 🤝 Preferred authentication methods
-	logger: console, // 📝 Override the built-in logger (e.g., custom logging)
 }
 ```
 
