@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- Closing an SMTP connection now completes pending callbacks so queued mail can proceed.
 - Keep a message stream’s DATA bytes, terminator, and abort on its original
   SMTP socket. A replacement connection cannot receive or be closed by the old
   stream. Client subclasses that defer `super._sendmessage` should forward its

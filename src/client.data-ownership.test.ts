@@ -6,11 +6,11 @@ import { SMTPState } from './connection.js'
 import { SMTPErrorStates } from './error.js'
 import { Message } from './message.js'
 
+type DataReplacement = 'continue' | 'accepted' | 'rejected' | 'registration'
+
 // Only the TCP dial/write and the MIME producer are controlled. Feed wire
 // replies through the real monitor so logger re-entry has its normal timing.
-function startDelivery(
-	replaceOn?: 'continue' | 'accepted' | 'rejected' | 'registration'
-) {
+function startMail(replaceOn?: DataReplacement | 'sender') {
 	function peer(socket: Socket) {
 		return {
 			socket,
@@ -63,20 +63,12 @@ function startDelivery(
 	const done = vi.fn()
 	client.send(message, done)
 	const [a] = peers
-	for (const line of [
-		'220 original',
-		'250 greeting',
-		'250 sender',
-		'250 recipient',
-	])
-		a.reply(line)
+	a.reply('220 original')
+	a.reply('250 greeting')
 	expect(a.write.mock.calls).toEqual([
 		['ehlo client.test\r\n'],
 		['mail FROM:<a@example.test>\r\n'],
-		['RCPT TO:<b@example.test>\r\n'],
-		...(replaceOn === 'registration' ? [] : [['data\r\n']]),
 	])
-	if (replaceOn !== 'registration') a.reply('354 continue')
 	function expectReplacementUntouched() {
 		expect.soft(peers[1].write).not.toHaveBeenCalled()
 		expect.soft(client.smtp.state()).toBe(SMTPState.CONNECTED)
@@ -91,6 +83,40 @@ function startDelivery(
 		queue: client.queue,
 	}
 }
+
+function startDelivery(replaceOn?: DataReplacement) {
+	const d = startMail(replaceOn)
+	d.a.reply('250 sender')
+	d.a.reply('250 recipient')
+	expect(d.a.write.mock.calls.slice(2)).toEqual([
+		['RCPT TO:<b@example.test>\r\n'],
+		...(replaceOn === 'registration' ? [] : [['data\r\n']]),
+	])
+	if (replaceOn !== 'registration') d.a.reply('354 continue')
+	return d
+}
+
+it.each([
+	['250 sender', { code: SMTPErrorStates.CONNECTIONCLOSED }],
+	[
+		'550 sender',
+		{
+			code: SMTPErrorStates.BADRESPONSE,
+			smtp: expect.stringContaining('550 sender'),
+		},
+	],
+] as const)(
+	'does not send RCPT or RSET on a session installed while logging MAIL reply "%s"',
+	(reply, error) => {
+		const d = startMail('sender')
+		d.a.reply(reply)
+		d.expectReplacementUntouched()
+		expect(d.done).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining(error),
+			d.message
+		)
+	}
+)
 
 it('does not issue DATA if listener registration replaces the socket', () => {
 	const d = startDelivery('registration')

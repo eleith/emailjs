@@ -1,4 +1,5 @@
 import { Socket } from 'node:net'
+import { setImmediate } from 'node:timers/promises'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { SMTPConnection, SMTPState } from './connection.js'
 import { SMTPErrorStates } from './error.js'
@@ -25,8 +26,7 @@ class TestConnection extends SMTPConnection {
 	}
 }
 
-function createScriptedPeer() {
-	const socket = new Socket()
+function createScriptedPeer(socket = new Socket()) {
 	const write = vi.spyOn(socket, 'write').mockReturnValue(true)
 	onTestFinished(() => {
 		socket.destroy()
@@ -39,6 +39,153 @@ function createScriptedPeer() {
 		})
 	return { socket, write, reply }
 }
+
+// Stub only the dial so connect() installs its real monitor and close handling.
+function dialScriptedPeer(conn: SMTPConnection, done = vi.fn()) {
+	const dial = vi.spyOn(Socket.prototype, 'connect').mockReturnThis()
+	try {
+		conn.connect(done)
+		return createScriptedPeer(dial.mock.contexts[0] as Socket)
+	} finally {
+		dial.mockRestore()
+	}
+}
+
+function connectScriptedPeer(conn: SMTPConnection) {
+	const peer = dialScriptedPeer(conn)
+	peer.reply('220', 'ready')
+	return peer
+}
+
+const closed = expect.objectContaining({
+	code: SMTPErrorStates.CONNECTIONCLOSED,
+})
+
+it('does not dial after a connecting logger closes the attempt', () => {
+	const dial = vi.spyOn(Socket.prototype, 'connect').mockReturnThis()
+	onTestFinished(() => {
+		dial.mockRestore()
+	})
+	const conn = new SMTPConnection({
+		logger(entry) {
+			if (String(entry).startsWith('connecting:')) conn.close(true)
+		},
+	})
+	const done = vi.fn()
+	conn.connect(done)
+	expect(done).toHaveBeenCalledExactlyOnceWith(closed)
+	expect(dial).not.toHaveBeenCalled()
+})
+
+it('settles all pending commands on explicit close, but not response observers', async () => {
+	const conn = new SMTPConnection()
+	const peer = connectScriptedPeer(conn)
+	const [first, second, observer, onClose] = [
+		vi.fn(),
+		vi.fn(),
+		vi.fn(),
+		vi.fn(),
+	]
+	conn.command('noop', first)
+	peer.socket.once('response', observer)
+	conn.command('rset', second)
+	expect(peer.write.mock.calls).toEqual([['noop\r\n'], ['rset\r\n']])
+	conn.once('close', onClose)
+	conn.close()
+	peer.socket.emit('data', '250 stale\r\n')
+	await setImmediate()
+	for (const done of [first, second]) {
+		expect(done).toHaveBeenCalledExactlyOnceWith(closed)
+		expect(onClose).toHaveBeenCalledBefore(done)
+	}
+	expect(observer).not.toHaveBeenCalled()
+})
+
+it('reports a TLS authorization failure once instead of the subsequent close', async () => {
+	const conn = new SMTPConnection({ ssl: { rejectUnauthorized: true } })
+	const done = vi.fn()
+	const peer = dialScriptedPeer(conn, done)
+	peer.socket.emit('secureConnect')
+	await setImmediate()
+	expect(done).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({ code: SMTPErrorStates.CONNECTIONAUTH })
+	)
+	expect(conn.state()).toBe(SMTPState.NOTCONNECTED)
+})
+
+it('reports the rejected banner without quitting the replacement opened by its logger', async () => {
+	let replacement!: ReturnType<typeof connectScriptedPeer>
+	const conn = new SMTPConnection({
+		logger(entry) {
+			if (entry === 'response (data): 421 unavailable') {
+				conn.close(true)
+				replacement = connectScriptedPeer(conn)
+			}
+		},
+	})
+	const done = vi.fn()
+	dialScriptedPeer(conn, done).reply('421', 'unavailable')
+	await setImmediate()
+	expect(done).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({
+			code: SMTPErrorStates.BADRESPONSE,
+			smtp: '421 unavailable',
+		})
+	)
+	expect(replacement.write).not.toHaveBeenCalled()
+	expect(conn.state()).toBe(SMTPState.CONNECTED)
+})
+
+it('retains the peer end error for a pending command', async () => {
+	const conn = new SMTPConnection()
+	const peer = connectScriptedPeer(conn)
+	const done = vi.fn()
+	conn.command('noop', done)
+	peer.socket.emit('end')
+	await setImmediate()
+	expect(done).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({ code: SMTPErrorStates.CONNECTIONENDED })
+	)
+})
+
+it('waits for QUIT before dialing again and calls the reconnect callback once', async () => {
+	const conn = new SMTPConnection()
+	const original = connectScriptedPeer(conn)
+	const dial = vi.spyOn(Socket.prototype, 'connect').mockReturnThis()
+	onTestFinished(() => {
+		dial.mockRestore()
+	})
+	const done = vi.fn()
+	conn.connect(done)
+	expect(original.write).toHaveBeenCalledExactlyOnceWith('quit\r\n')
+	expect(dial).not.toHaveBeenCalled()
+	original.reply('221', 'bye')
+	expect(dial).toHaveBeenCalledTimes(1)
+	createScriptedPeer(dial.mock.contexts[0] as Socket).reply('220', 'ready')
+	await setImmediate()
+	expect(done).toHaveBeenCalledExactlyOnceWith(null, '220 ready')
+})
+
+it('does not let the old QUIT callback close a successor opened on close', async () => {
+	const conn = new SMTPConnection()
+	const original = connectScriptedPeer(conn)
+	let successor!: ReturnType<typeof connectScriptedPeer>
+	conn.once('close', () => {
+		successor = connectScriptedPeer(conn)
+	})
+	const quit = vi.fn()
+	conn.quit(quit)
+	expect(original.write).toHaveBeenCalledExactlyOnceWith('quit\r\n')
+	conn.close(true)
+	await setImmediate()
+	expect(quit).toHaveBeenCalledTimes(1)
+	expect(quit.mock.calls[0][0]).toEqual(closed)
+	const done = vi.fn()
+	conn.command('noop', done)
+	expect(successor.write).toHaveBeenCalledExactlyOnceWith('noop\r\n')
+	successor.reply('250', 'ok')
+	expect(done).toHaveBeenCalledExactlyOnceWith(null, '250 ok', 'ok')
+})
 
 it('allows JavaScript callers to omit the callback to public send()', () => {
 	const peer = createScriptedPeer()

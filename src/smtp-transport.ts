@@ -1,4 +1,5 @@
 import type { Socket } from 'net'
+import { SMTPError, SMTPErrorStates } from './error.js'
 import { AuthAdmission, requestVerb } from './auth-admission.js'
 
 type ReplyHandler = (err: Error | null | undefined, ...rest: unknown[]) => void
@@ -35,12 +36,12 @@ export class SmtpTransport {
 			this.greetingPaused = wasPaused
 		}
 	}
-	private pendingReply?: ReplyHandler
+	private readonly pendingReplyHandlers = new Set<ReplyHandler>()
 	private pendingOperations = 0
 	private finishCleanup?: () => void
 
 	private get idle() {
-		return !this.pendingReply && this.pendingOperations === 0
+		return this.pendingReplyHandlers.size === 0 && this.pendingOperations === 0
 	}
 
 	// A greylist delay or TLS handshake outlives the reply that started it.
@@ -70,10 +71,45 @@ export class SmtpTransport {
 		private readonly greetingAccepted: (verb: 'EHLO' | 'HELO') => void
 	) {}
 
+	// Banners and commands both wait for one reply on this socket.
+	waitForReply(handler: ReplyHandler, canWait = () => this.isAttached(this)) {
+		const completeOnce: ReplyHandler = (err, ...rest) => {
+			if (!this.pendingReplyHandlers.delete(completeOnce)) return
+			try {
+				handler(err, ...rest)
+			} finally {
+				if (this.idle) this.finishCleanup?.()
+			}
+		}
+		this.pauseGreetingWhile(() => this.socket.once('response', completeOnce))
+		// A newListener hook may have closed this socket or sent a command.
+		if (!canWait()) {
+			this.socket.off('response', completeOnce)
+			return null
+		}
+		this.pendingReplyHandlers.add(completeOnce)
+		return completeOnce
+	}
+
+	failPendingReplies() {
+		for (const completeOnce of this.pendingReplyHandlers) {
+			this.socket.off('response', completeOnce)
+			// A response or peer error already being dispatched gets first claim.
+			queueMicrotask(() =>
+				completeOnce(
+					SMTPError.create(
+						'connection has closed',
+						SMTPErrorStates.CONNECTIONCLOSED
+					)
+				)
+			)
+		}
+	}
+
 	writeBody(data: string) {
 		this.pauseGreetingWhile(() => this.log(data))
 		if (!this.isAttached(this)) return
-		if (this.pendingReply) this.auth.overlap()
+		if (this.pendingReplyHandlers.size) this.auth.overlap()
 		this.auth.untrackedWrite(data)
 		this.write(data)
 	}
@@ -113,7 +149,9 @@ export class SmtpTransport {
 			// A fallback HELO can be inside its own greylist retry timer, but
 			// it must never write over another command's pending reply.
 			return (
-				!this.pendingReply && !this.greetingPaused && this.auth.allowsGreeting
+				this.pendingReplyHandlers.size === 0 &&
+				!this.greetingPaused &&
+				this.auth.allowsGreeting
 			)
 		}
 		const canStillSendRequest = () =>
@@ -125,30 +163,19 @@ export class SmtpTransport {
 		this.pauseGreetingWhile(() => this.log(request))
 		if (!canStillSendRequest()) return false
 
-		const handleReply: ReplyHandler = (err, data, message) => {
-			if (this.pendingReply === handleReply) this.pendingReply = undefined
-			try {
-				if (err) return onReply(err)
-				const greeting = this.auth.observeReply(
-					verb,
-					Number((data as { code?: string })?.code)
-				)
-				if (greeting && this.isAttached(this)) this.greetingAccepted(greeting)
-				this.pauseGreetingWhile(() => this.log(data))
-				onReply(null, data, message)
-			} finally {
-				if (this.idle) this.finishCleanup?.()
-			}
-		}
-		this.pauseGreetingWhile(() => this.socket.once('response', handleReply))
-		// A newListener hook can retire the transport or send a competing request.
-		if (!canStillSendRequest()) {
-			this.socket.removeListener('response', handleReply)
-			return false
-		}
+		const waiting = this.waitForReply((err, data, message) => {
+			if (err) return onReply(err)
+			const greeting = this.auth.observeReply(
+				verb,
+				Number((data as { code?: string })?.code)
+			)
+			if (greeting && this.isAttached(this)) this.greetingAccepted(greeting)
+			this.pauseGreetingWhile(() => this.log(data))
+			onReply(null, data, message)
+		}, canStillSendRequest)
+		if (!waiting) return false
 		this.auth.observeRequest(request)
-		if (this.pendingReply) this.auth.overlap()
-		this.pendingReply = handleReply
+		if (this.pendingReplyHandlers.size > 1) this.auth.overlap()
 		this.write(request)
 		return true
 	}

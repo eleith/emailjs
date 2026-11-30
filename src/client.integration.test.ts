@@ -150,8 +150,54 @@ describe('Client Integration', () => {
 			sender.smtp.close(true)
 			await new Promise<void>((resolve) => relay.close(resolve))
 		})
-		return { sender, recipients }
+		return { sender, recipients, relay }
 	}
+
+	it.each(['onConnect', 'onMailFrom'] as const)(
+		'explicit close during %s fails only the active delivery',
+		async (hook) => {
+			const { sender, recipients, relay } = await startRelayWithDelayedAuth(0)
+			// Close before the relay sends the banner / acknowledges MAIL FROM.
+			vi.spyOn(relay, hook).mockImplementationOnce(() => sender.smtp.close())
+			const headers = { from: 'from@example.test', text: 'queued mail' }
+			const first = new Message({ ...headers, to: 'first@example.test' })
+			const next = new Message({ ...headers, to: 'next@example.test' })
+			const onFirst = vi.fn()
+			sender.send(first, onFirst)
+			const nextDelivery = sender.sendAsync(next)
+
+			await vi.waitFor(() => expect(onFirst).toHaveBeenCalled())
+			await expect(nextDelivery).resolves.toBe(next)
+			expect(onFirst).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ code: SMTPErrorStates.CONNECTIONCLOSED }),
+				first
+			)
+			expect(recipients).toEqual(['next@example.test'])
+		}
+	)
+
+	it('preserves the next setup error after a same-turn close', async () => {
+		const { sender, recipients } = await startRelayWithDelayedAuth(2)
+		const headers = {
+			from: 'from@example.test',
+			subject: 'queued mail',
+			text: 'body',
+		}
+		const first = new Message({ ...headers, to: 'first@example.test' })
+		const onFirst = vi.fn()
+		sender.send(first, onFirst)
+		sender.smtp.close(true)
+		const next = sender.sendAsync({ ...headers, to: 'next@example.test' })
+
+		await expect(next).rejects.toMatchObject({
+			code: SMTPErrorStates.AUTHNOTSUPPORTED,
+		})
+		expect(onFirst).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ code: SMTPErrorStates.CONNECTIONCLOSED }),
+			first
+		)
+		expect(recipients).toEqual([])
+	})
 
 	it('delivers already queued mail on a fresh connection after unsupported AUTH', async () => {
 		const { sender, recipients } = await startRelayWithDelayedAuth(1)

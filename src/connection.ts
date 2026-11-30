@@ -229,11 +229,21 @@ export class SMTPConnection extends EventEmitter {
 		this.ssl = options.ssl || this.ssl
 
 		if (this._state !== SMTPState.NOTCONNECTED) {
-			this.quit(() => this.connect(callback, port, host, options))
+			return this.quit(() => this.connect(callback, port, host, options))
 		}
 
+		const interrupted = () =>
+			caller(
+				callback,
+				SMTPError.create(
+					'connection closed during greeting',
+					SMTPErrorStates.CONNECTIONCLOSED
+				)
+			)
 		const connected = () => {
+			if (this.sock !== socket) return
 			this.log(`connected: ${this.host}:${this.port}`)
+			if (this.sock !== socket) return
 
 			if (this.ssl && !this.tls) {
 				// if key/ca/cert was passed in, check if connection is authorized
@@ -245,8 +255,7 @@ export class SMTPConnection extends EventEmitter {
 					(this.ssl as any).rejectUnauthorized !== false
 				) {
 					this.close(true)
-					caller(
-						callback,
+					failGreeting?.(
 						SMTPError.create(
 							'could not establish an ssl connection',
 							SMTPErrorStates.CONNECTIONAUTH
@@ -259,13 +268,13 @@ export class SMTPConnection extends EventEmitter {
 		}
 
 		const connectedErrBack = (err?: Error) => {
+			if (this.sock !== socket) return
 			if (!err) {
 				connected()
 			} else {
 				this.close(true)
 				this.log(err)
-				caller(
-					callback,
+				failGreeting?.(
 					SMTPError.create(
 						'could not connect',
 						SMTPErrorStates.COULDNOTCONNECT,
@@ -278,7 +287,7 @@ export class SMTPConnection extends EventEmitter {
 		const response = (
 			err: Error | null | undefined,
 			data?: unknown,
-			message?: string
+			message?: unknown
 		) => {
 			if (err) {
 				caller(callback, err)
@@ -291,13 +300,14 @@ export class SMTPConnection extends EventEmitter {
 				}
 				if (msg.code == '220') {
 					this.log(msg.data)
+					if (this.sock !== socket) return interrupted()
 
 					// might happen first, so no need to wait on connected()
 					this._state = SMTPState.CONNECTED
 					caller(callback, null, msg.data)
 				} else {
 					this.log(`response (data): ${msg.data}`)
-					this.quit(() => {
+					const rejected = () =>
 						caller(
 							callback,
 							SMTPError.create(
@@ -307,15 +317,19 @@ export class SMTPConnection extends EventEmitter {
 								msg.data
 							)
 						)
-					})
+					if (this.sock === socket) this.quit(rejected)
+					else rejected()
 				}
 			}
 		}
 
+		let socket = this.sock
 		this._state = SMTPState.CONNECTING
 		this.log(`connecting: ${this.host}:${this.port}`)
+		if (this._state !== SMTPState.CONNECTING || this.sock !== socket)
+			return interrupted()
 
-		let socket = this.sock
+		let transport: SmtpTransport
 		try {
 			if (this.ssl) {
 				socket = connect(
@@ -331,6 +345,7 @@ export class SMTPConnection extends EventEmitter {
 				socket.connect(this.port, this.host.trim(), connectedErrBack)
 			}
 			this.resetTransport(socket)
+			transport = this.activeTransport!
 			startSession(this, () => this.transport)
 			this.watchSmtpReplies(socket)
 		} catch (err) {
@@ -338,7 +353,8 @@ export class SMTPConnection extends EventEmitter {
 			if (this.sock === socket) this.close(true)
 			return caller(callback, err as Error)
 		}
-		this.sock.once('response', response)
+		const failGreeting = transport.waitForReply(response)
+		if (!failGreeting) interrupted()
 	}
 
 	public send(
@@ -870,6 +886,7 @@ export class SMTPConnection extends EventEmitter {
 	public close(force = false) {
 		const closingSocket = this.sock
 		const closingMonitor = this.monitor
+		const closingTransport = this.activeTransport
 
 		// Reset the session before a logger or close listener can reconnect.
 		endSession(this)
@@ -881,6 +898,7 @@ export class SMTPConnection extends EventEmitter {
 		this.features = null
 		this.loggedin = !(this.user() && this.password())
 
+		closingTransport?.failPendingReplies()
 		closingMonitor?.stop()
 		if (closingSocket) {
 			if (force) {
@@ -895,10 +913,11 @@ export class SMTPConnection extends EventEmitter {
 	}
 
 	public quit(callback?: (...rest: unknown[]) => void) {
+		const socket = this.sock
 		this.command(
 			'quit',
 			(err, data) => {
-				this.close()
+				if (this.sock === socket) this.close()
 				caller(callback, err, data)
 			},
 			[221, 250]
