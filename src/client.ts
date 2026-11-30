@@ -271,7 +271,19 @@ export class SMTPClient {
 	}
 
 	protected _sendsmtp(stack: MessageStack, next: (msg: MessageStack) => void) {
+		const session = getSession(this.smtp)
 		return (err?: Error | null) => {
+			// Never continue or reset an envelope on a replacement connection.
+			if (session !== getSession(this.smtp)) {
+				return this._senddone(
+					err ??
+						SMTPError.create(
+							'connection closed during envelope',
+							SMTPErrorStates.CONNECTIONCLOSED
+						),
+					stack
+				)
+			}
 			if (!err && next) {
 				next.apply(this, [stack])
 			} else {
