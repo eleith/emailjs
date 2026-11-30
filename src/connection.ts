@@ -315,21 +315,29 @@ export class SMTPConnection extends EventEmitter {
 		this._state = SMTPState.CONNECTING
 		this.log(`connecting: ${this.host}:${this.port}`)
 
-		if (this.ssl) {
-			this.sock = connect(
-				this.port,
-				this.host.trim(),
-				typeof this.ssl === 'object' ? this.ssl : {},
-				connected
-			)
-		} else {
-			this.sock = new Socket()
-			this.sock.connect(this.port, this.host.trim(), connectedErrBack)
+		let socket = this.sock
+		try {
+			if (this.ssl) {
+				socket = connect(
+					this.port,
+					this.host.trim(),
+					typeof this.ssl === 'object' ? this.ssl : {},
+					connected
+				)
+				this.sock = socket
+			} else {
+				socket = new Socket()
+				this.sock = socket
+				socket.connect(this.port, this.host.trim(), connectedErrBack)
+			}
+			this.resetTransport(socket)
+			startSession(this, () => this.transport)
+			this.watchSmtpReplies(socket)
+		} catch (err) {
+			// Invalid dial or timeout options can fail before any reply listener exists.
+			if (this.sock === socket) this.close(true)
+			return caller(callback, err as Error)
 		}
-
-		this.resetTransport(this.sock)
-		startSession(this, () => this.transport)
-		this.watchSmtpReplies(this.sock)
 		this.sock.once('response', response)
 	}
 

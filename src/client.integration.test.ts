@@ -7,7 +7,7 @@ import {
 	onTestFinished,
 	vi,
 } from 'vitest'
-import type { AddressInfo } from 'net'
+import { Socket, type AddressInfo } from 'net'
 import { SMTPServer } from 'smtp-server'
 import type { SMTPServerSession } from 'smtp-server'
 import { SMTPClient, Message, SMTPErrorStates } from './index.js'
@@ -156,23 +156,59 @@ describe('Client Integration', () => {
 	it('delivers already queued mail on a fresh connection after unsupported AUTH', async () => {
 		const { sender, recipients } = await startRelayWithDelayedAuth(1)
 		const onFirst = vi.fn()
-		const first = {
-			from: 'from@example.test',
-			to: 'first@example.test',
-			subject: 'queued mail',
-			text: 'first',
-		}
-		sender.send(first, (err) => onFirst(err, sender.smtp.state()))
-		await sender.sendAsync({ ...first, to: 'next@example.test' })
+		const headers = { from: 'from@example.test', text: 'queued mail' }
+		const first = new Message({ ...headers, to: 'first@example.test' })
+		const next = new Message({ ...headers, to: 'next@example.test' })
+		const waiting = () => sender.queue.map(({ message }) => message)
+		const login = sender.smtp.login.bind(sender.smtp)
+		let waitingAtLogin: Message[] = []
+		vi.spyOn(sender.smtp, 'login').mockImplementationOnce((done) => {
+			waitingAtLogin = waiting()
+			login(done)
+		})
 
+		sender.send(first, (err, msg) => onFirst(err, msg, sender.smtp.state()))
+		const nextDelivery = sender.sendAsync(next)
+		expect(waiting()).toEqual([next])
+		await expect(nextDelivery).resolves.toBe(next)
+
+		expect(waitingAtLogin).toEqual([next])
 		expect(onFirst).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({ code: SMTPErrorStates.AUTHNOTSUPPORTED }),
+			first,
 			SMTPState.NOTCONNECTED
 		)
 		expect(recipients).toEqual(['next@example.test'])
 	})
 
-	it('recovers when the close logger starts the next setup before close is emitted', async () => {
+	it('reports a synchronous dial failure and delivers the next message', async () => {
+		const { sender, recipients } = await startRelayWithDelayedAuth(0)
+		const headers = { from: 'from@example.test', text: 'dial test' }
+		const first = new Message({ ...headers, to: 'first@example.test' })
+		const next = new Message({ ...headers, to: 'next@example.test' })
+		const onFirst = vi.fn()
+		const dial = vi
+			.spyOn(Socket.prototype, 'connect')
+			.mockImplementationOnce(() => {
+				throw new Error('dial failed')
+			})
+		try {
+			sender.send(first, onFirst)
+		} finally {
+			dial.mockRestore()
+		}
+
+		await expect(sender.sendAsync(next)).resolves.toBe(next)
+		expect(onFirst).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				message: expect.stringContaining('dial failed'),
+			}),
+			first
+		)
+		expect(recipients).toEqual(['next@example.test'])
+	})
+
+	it('delivers mail enqueued by the close logger before close is emitted', async () => {
 		const next = {
 			from: 'from@example.test',
 			to: 'next@example.test',
