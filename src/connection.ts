@@ -59,6 +59,9 @@ type CallbackFn = (err: Error | null | undefined, ...rest: unknown[]) => void
 type CommandCallback = (err: Error | null | undefined, data?: unknown) => void
 type SmtpRequestSender = (request: string, onReply: CommandCallback) => void
 
+const mailFrom = (path: string) => `mail FROM:${path}`
+const rcptTo = (path: string) => `RCPT TO:${path}`
+
 export type SMTPSocketOptions = Omit<
 	ConnectionOptions,
 	'port' | 'host' | 'path' | 'socket' | 'timeout' | 'secureContext'
@@ -676,14 +679,57 @@ export class SMTPConnection extends EventEmitter {
 		callback: (err: Error | null | undefined, data?: unknown) => void,
 		from: string
 	) {
-		this.command(`mail FROM:${from}`, callback)
+		this.command(mailFrom(from), callback)
 	}
 
 	public rcpt(
 		callback: (err: Error | null | undefined, data?: unknown) => void,
 		to: string
 	) {
-		this.command(`RCPT TO:${to}`, callback, [250, 251])
+		this.command(rcptTo(to), callback, [250, 251])
+	}
+
+	/** @internal Submit the whole envelope on the transport which starts MAIL. */
+	sendEnvelope(
+		from: string,
+		recipients: readonly string[],
+		done: CommandCallback
+	) {
+		const transport = this.transport
+		if (!transport || this._state !== SMTPState.CONNECTED) {
+			return done(
+				SMTPError.create(
+					'no connection has been established',
+					SMTPErrorStates.NOCONNECTION
+				)
+			)
+		}
+		const sendOnTransport: SmtpRequestSender = (line, reply) => {
+			if (!transport.trySendRequest(line, reply)) {
+				reply(
+					SMTPError.create(
+						'connection closed during envelope',
+						SMTPErrorStates.CONNECTIONCLOSED
+					)
+				)
+			}
+		}
+		const paths = recipients.values()
+		const nextRecipient: CommandCallback = (err) => {
+			if (err) {
+				// RSET is cleanup on this socket, not the delivery result.
+				return this.runCommand('rset', () => done(err), 250, sendOnTransport)
+			}
+			const next = paths.next()
+			if (next.done) return done(null)
+			this.runCommand(
+				rcptTo(next.value),
+				nextRecipient,
+				[250, 251],
+				sendOnTransport
+			)
+		}
+		this.runCommand(mailFrom(from), nextRecipient, 250, sendOnTransport)
 	}
 
 	/** @internal Bind the client's delivery to this socket before issuing DATA. */

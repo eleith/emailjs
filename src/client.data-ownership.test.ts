@@ -163,6 +163,17 @@ it('ignores a late MAIL reply on A while B is waiting for its sender reply', asy
 	expect(d.done).toHaveBeenCalledExactlyOnceWith(expect.any(Error), d.message)
 })
 
+it('does not start DATA after the last recipient reply logger closes the socket', async () => {
+	const d = startMail('recipient')
+	d.a.reply('250 sender')
+	d.a.reply('251 recipient')
+	await d.finishNext(envelope)
+	expect(d.done).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({ code: SMTPErrorStates.CONNECTIONCLOSED }),
+		d.message
+	)
+})
+
 it('does not issue DATA after its command logger closes the socket before the write', async () => {
 	const d = startMail('data\r\n')
 	d.a.reply('250 sender')

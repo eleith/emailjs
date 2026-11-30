@@ -3,6 +3,7 @@ import type { MessageAttachment, MessageHeaders } from './message.js'
 import { Message } from './message.js'
 import { SMTPError, SMTPErrorStates } from './error.js'
 import { getSession, type SmtpSession } from './smtp-session.js'
+import type { DataTransfer } from './smtp-data.js'
 import type { SMTPConnectionOptions } from './connection.js'
 import { SMTPConnection, SMTPState } from './connection.js'
 
@@ -236,49 +237,17 @@ export class SMTPClient {
 		)
 	}
 
-	protected _sendsmtp(stack: MessageStack, next: (msg: MessageStack) => void) {
-		const session = getSession(this.#smtp)
-		return (err?: Error | null) => {
-			// Never continue or reset an envelope on a replacement connection.
-			if (session !== getSession(this.#smtp)) {
-				return this._senddone(
-					err ??
-						SMTPError.create(
-							'connection closed during envelope',
-							SMTPErrorStates.CONNECTIONCLOSED
-						),
-					stack
-				)
-			}
-			if (!err && next) {
-				next.apply(this, [stack])
-			} else {
-				// if we snag on SMTP commands, call done, passing the error
-				// but first reset SMTP state so queue can continue polling
-				this.#smtp.rset(() => this._senddone(err as Error, stack))
-			}
-		}
-	}
-
 	protected _sendmail(stack: MessageStack) {
-		const from = stack.returnPath || stack.from
-		this.#smtp.mail(this._sendsmtp(stack, this._sendrcpt), '<' + from + '>')
-	}
-
-	protected _sendrcpt(stack: MessageStack) {
-		if (stack.to == null || typeof stack.to === 'string') {
-			throw new TypeError('stack.to must be array')
-		}
-
-		const to = stack.to.shift()?.address
-		this.#smtp.rcpt(
-			this._sendsmtp(stack, stack.to.length ? this._sendrcpt : this._senddata),
-			`<${to}>`
-		)
-	}
-
-	protected _senddata(stack: MessageStack) {
+		const from = `<${stack.returnPath || stack.from}>`
+		const recipients = stack.to.map(({ address }) => `<${address}>`)
 		const transfer = this.#smtp.captureDataTransfer()
+		this.#smtp.sendEnvelope(from, recipients, (err) => {
+			if (err) this._senddone(err, stack)
+			else this._senddata(stack, transfer)
+		})
+	}
+
+	protected _senddata(stack: MessageStack, transfer: DataTransfer) {
 		transfer.open((err) => {
 			if (err) this._senddone(err, stack)
 			else this._sendmessage(stack, transfer)

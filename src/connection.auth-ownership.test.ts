@@ -136,6 +136,85 @@ it('reports the rejected banner without quitting the replacement opened by its l
 	expect(conn.state()).toBe(SMTPState.CONNECTED)
 })
 
+it('does not start a managed envelope before the banner', () => {
+	const conn = new SMTPConnection()
+	const peer = dialScriptedPeer(conn)
+	const done = vi.fn()
+	conn.sendEnvelope('<a@example.test>', ['<b@example.test>'], done)
+	expect(done).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({ code: SMTPErrorStates.NOCONNECTION })
+	)
+	expect(peer.write).not.toHaveBeenCalled()
+	conn.close(true)
+})
+
+it.each(['250', '550'])(
+	'does not continue or reset an envelope on the successor opened by the %s MAIL reply logger',
+	async (code) => {
+		let successor!: ReturnType<typeof connectScriptedPeer>
+		const conn = new SMTPConnection({
+			logger(entry) {
+				if (
+					entry &&
+					typeof entry === 'object' &&
+					'code' in entry &&
+					entry.code === code
+				) {
+					conn.close(true)
+					successor = connectScriptedPeer(conn)
+				}
+			},
+		})
+		const original = connectScriptedPeer(conn)
+		const done = vi.fn()
+		conn.sendEnvelope('<a@example.test>', ['<b@example.test>'], done)
+		expect(original.write).toHaveBeenCalledExactlyOnceWith(
+			'mail FROM:<a@example.test>\r\n'
+		)
+		original.reply(code, 'sender status')
+		await setImmediate()
+		expect(successor.write).not.toHaveBeenCalled()
+		expect(conn.state()).toBe(SMTPState.CONNECTED)
+		expect(done).toHaveBeenCalledExactlyOnceWith(
+			code === '250'
+				? closed
+				: expect.objectContaining({
+						code: SMTPErrorStates.BADRESPONSE,
+						smtp: '550 sender status',
+					})
+		)
+	}
+)
+
+it('keeps the RCPT rejection when closing during its cleanup RSET', async () => {
+	const conn = new SMTPConnection()
+	const original = connectScriptedPeer(conn)
+	const done = vi.fn()
+	conn.sendEnvelope(
+		'<a@example.test>',
+		['<b@example.test>', '<c@example.test>'],
+		done
+	)
+	original.reply('250', 'sender ok')
+	original.reply('251', 'recipient forwarded')
+	expect(original.write).toHaveBeenLastCalledWith(
+		'RCPT TO:<c@example.test>\r\n'
+	)
+	original.reply('550', 'recipient denied')
+	expect(original.write).toHaveBeenLastCalledWith('rset\r\n')
+	expect(done).not.toHaveBeenCalled()
+	conn.close(true)
+	const successor = connectScriptedPeer(conn)
+	await setImmediate()
+	expect(done).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({
+			code: SMTPErrorStates.BADRESPONSE,
+			smtp: '550 recipient denied',
+		})
+	)
+	expect(successor.write).not.toHaveBeenCalled()
+})
+
 it('retains the peer end error for a pending command', async () => {
 	const conn = new SMTPConnection()
 	const peer = connectScriptedPeer(conn)
@@ -390,25 +469,29 @@ it('reports a socket retired by the send logger without leaving a reply listener
 	expect(done).toHaveBeenCalledExactlyOnceWith(expect.any(Error))
 })
 
-it('fails a greylisted command instead of retrying it on a replacement socket', () => {
-	vi.useFakeTimers()
-	onTestFinished(() => {
-		vi.useRealTimers()
-	})
-	const conn = new TestConnection()
-	const original = createScriptedPeer()
-	conn.attach(original.socket)
-	const done = vi.fn()
-	conn.command('noop', done)
-	original.reply('451', 'greylisted')
-	expect(done).not.toHaveBeenCalled()
-	conn.close(true)
-	const replacement = createScriptedPeer()
-	conn.attach(replacement.socket)
-	vi.runAllTimers()
-	expect(done).toHaveBeenCalledExactlyOnceWith(closed)
-	expect(replacement.write).not.toHaveBeenCalled()
-})
+it.each(['NOOP', 'envelope'])(
+	'fails a greylisted %s instead of retrying it on a replacement socket',
+	(operation) => {
+		vi.useFakeTimers()
+		onTestFinished(() => {
+			vi.useRealTimers()
+		})
+		const conn = new TestConnection()
+		const original = createScriptedPeer()
+		conn.attach(original.socket)
+		const done = vi.fn()
+		if (operation === 'NOOP') conn.command('noop', done)
+		else conn.sendEnvelope('<a@example.test>', ['<b@example.test>'], done)
+		original.reply('451', 'greylisted')
+		expect(done).not.toHaveBeenCalled()
+		conn.close(true)
+		const replacement = createScriptedPeer()
+		conn.attach(replacement.socket)
+		vi.runAllTimers()
+		expect(done).toHaveBeenCalledExactlyOnceWith(closed)
+		expect(replacement.write).not.toHaveBeenCalled()
+	}
+)
 
 it('never writes an AUTH retry to a replacement socket', () => {
 	vi.useFakeTimers()
