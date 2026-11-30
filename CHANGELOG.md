@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Changed
 
+- `SMTPClient.queue` now contains only waiting messages, including during connection setup.
+- `SMTPConnection.connect()` reports synchronous dial errors through its callback instead of throwing.
 - Group the steps for each SMTP authentication mechanism together internally.
   Mechanism preference, wire commands, and login callbacks are unchanged.
 

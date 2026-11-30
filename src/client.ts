@@ -162,25 +162,30 @@ export class SMTPClient {
 	}
 
 	protected _poll() {
-		if (this.waitingForQuitToFinish || this.retiringSetupSession) return
+		if (
+			this.sending ||
+			this.waitingForQuitToFinish ||
+			this.retiringSetupSession
+		)
+			return
 
 		if (this.timer != null) {
 			clearTimeout(this.timer)
 		}
 
+		const state = this.smtp.state()
 		if (this.queue.length) {
-			if (this.smtp.state() == SMTPState.NOTCONNECTED) {
-				this._connect(this.queue[0])
-			} else if (
-				this.smtp.state() == SMTPState.CONNECTED &&
-				!this.sending &&
-				this.ready
-			) {
-				this._sendmail(this.queue.shift() as MessageStack)
-			}
+			const needsConnection = state === SMTPState.NOTCONNECTED
+			const canReuseConnection = state === SMTPState.CONNECTED && this.ready
+			if (!needsConnection && !canReuseConnection) return
+
+			const delivery = this.queue.shift()!
+			this.sending = true
+			if (needsConnection) this._connect(delivery)
+			else this._sendmail(delivery)
 		}
 		// Give new mail one second to arrive before closing an idle connection.
-		else if (!this.sending && this.smtp.state() == SMTPState.CONNECTED) {
+		else if (state === SMTPState.CONNECTED) {
 			this.timer = setTimeout(() => {
 				this.timer = null
 				this.waitingForQuitToFinish = true
@@ -191,39 +196,49 @@ export class SMTPClient {
 	}
 
 	protected _connect(stack: MessageStack) {
-		const finishSetup = (err?: Error | null, session?: SmtpSession) => {
-			if (err) {
-				// The callback may immediately enqueue a retry.
-				this.queue.shift()
-				if (isUnsupportedAuthError(err)) session?.close()
-				if (session && shouldCloseSetupSessionWhenIdle(err)) {
-					this.retiringSetupSession = true
-					try {
-						stack.callback(err, stack.message)
-					} finally {
-						session.closeWhenIdle(() => {
-							this.retiringSetupSession = false
-							this._poll()
-						})
-					}
-					return
-				}
-				stack.callback(err, stack.message)
-			} else {
-				this.ready = true
-			}
-			this._poll()
-		}
-
 		this.ready = false
 		this.smtp.connect((err) => {
-			if (err) return finishSetup(err)
-
-			const currentSmtpSession = getSession(this.smtp)
-			const done = (err?: Error | null) => finishSetup(err, currentSmtpSession)
+			if (err) return this._senddone(err, stack)
+			const session = getSession(this.smtp)
+			const done = (err?: Error | null) => this.finishSetup(stack, session, err)
 			if (this.smtp.authorized()) this.smtp.ehlo_or_helo_if_needed(done)
 			else this.smtp.login(done)
 		})
+	}
+
+	private finishSetup(
+		stack: MessageStack,
+		session: SmtpSession | undefined,
+		err?: Error | null
+	) {
+		if (!err) {
+			if (
+				session !== getSession(this.smtp) ||
+				this.smtp.state() !== SMTPState.CONNECTED
+			)
+				return this._senddone(
+					SMTPError.create(
+						'connection closed during setup',
+						SMTPErrorStates.CONNECTIONCLOSED
+					),
+					stack
+				)
+			this.ready = true
+			return this._sendmail(stack)
+		}
+
+		if (isUnsupportedAuthError(err)) session?.close()
+		if (!session || !shouldCloseSetupSessionWhenIdle(err))
+			return this._senddone(err, stack)
+		this.retiringSetupSession = true
+		try {
+			this._senddone(err, stack)
+		} finally {
+			session.closeWhenIdle(() => {
+				this.retiringSetupSession = false
+				this._poll()
+			})
+		}
 	}
 
 	protected _canMakeMessage(msg: MessageHeaders) {
@@ -269,7 +284,6 @@ export class SMTPClient {
 
 	protected _sendmail(stack: MessageStack) {
 		const from = stack.returnPath || stack.from
-		this.sending = true
 		this.smtp.mail(this._sendsmtp(stack, this._sendrcpt), '<' + from + '>')
 	}
 
