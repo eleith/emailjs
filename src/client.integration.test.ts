@@ -11,7 +11,6 @@ import { Socket, type AddressInfo } from 'net'
 import { SMTPServer } from 'smtp-server'
 import type { SMTPServerSession } from 'smtp-server'
 import { SMTPClient, Message, SMTPErrorStates } from './index.js'
-import { DEFAULT_TIMEOUT, SMTPState } from './connection.js'
 
 const port = 5560
 
@@ -57,17 +56,13 @@ const client = new SMTPClient({
 describe('Client Integration', () => {
 	beforeAll(async () => {
 		return new Promise<void>((resolve) => {
-			server.listen(port, '127.0.0.1', () => {
-				// Prevent unhandled error events on the client socket
-				client.smtp['sock']?.on('error', () => {})
-				resolve()
-			})
+			server.listen(port, '127.0.0.1', resolve)
 		})
 	})
 
 	afterAll(async () => {
 		return new Promise<void>((resolve) => {
-			client.smtp.close()
+			client.close()
 			server.close(() => resolve())
 		})
 	})
@@ -147,7 +142,7 @@ describe('Client Integration', () => {
 			logger,
 		})
 		onTestFinished(async () => {
-			sender.smtp.close(true)
+			sender.close()
 			await new Promise<void>((resolve) => relay.close(resolve))
 		})
 		return { sender, recipients, relay }
@@ -205,7 +200,7 @@ describe('Client Integration', () => {
 		const first = new Message({ ...headers, to: 'first@example.test' })
 		const onFirst = vi.fn()
 		sender.send(first, onFirst)
-		sender.smtp.close(true)
+		sender.close()
 		const next = sender.sendAsync({ ...headers, to: 'next@example.test' })
 
 		await expect(next).rejects.toMatchObject({
@@ -219,29 +214,35 @@ describe('Client Integration', () => {
 	})
 
 	it('delivers already queued mail on a fresh connection after unsupported AUTH', async () => {
-		const { sender, recipients } = await startRelayWithDelayedAuth(1)
+		const waitingAtGreeting: Message[][] = []
+		const closed = vi.fn()
+		const { sender, recipients, relay } = await startRelayWithDelayedAuth(
+			1,
+			(entry) => {
+				if (entry === 'smtp connection destroyed!') closed()
+				if (typeof entry === 'string' && /^ehlo /i.test(entry))
+					waitingAtGreeting.push(sender.queue.map(({ message }) => message))
+			}
+		)
+		const connect = vi.spyOn(relay, 'onConnect')
+		const auth = vi.spyOn(relay, 'onAuth')
 		const onFirst = vi.fn()
 		const headers = { from: 'from@example.test', text: 'queued mail' }
 		const first = new Message({ ...headers, to: 'first@example.test' })
 		const next = new Message({ ...headers, to: 'next@example.test' })
-		const waiting = () => sender.queue.map(({ message }) => message)
-		const login = sender.smtp.login.bind(sender.smtp)
-		let waitingAtLogin: Message[] = []
-		vi.spyOn(sender.smtp, 'login').mockImplementationOnce((done) => {
-			waitingAtLogin = waiting()
-			login(done)
-		})
 
-		sender.send(first, (err, msg) => onFirst(err, msg, sender.smtp.state()))
+		sender.send(first, onFirst)
 		const nextDelivery = sender.sendAsync(next)
-		expect(waiting()).toEqual([next])
+		expect(sender.queue.map(({ message }) => message)).toEqual([next])
 		await expect(nextDelivery).resolves.toBe(next)
 
-		expect(waitingAtLogin).toEqual([next])
+		expect(closed).toHaveBeenCalledBefore(onFirst)
+		expect(waitingAtGreeting).toEqual([[next], []])
+		expect(connect).toHaveBeenCalledTimes(2)
+		expect(auth).toHaveBeenCalledTimes(1)
 		expect(onFirst).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({ code: SMTPErrorStates.AUTHNOTSUPPORTED }),
-			first,
-			SMTPState.NOTCONNECTED
+			first
 		)
 		expect(recipients).toEqual(['next@example.test'])
 	})
@@ -285,7 +286,11 @@ describe('Client Integration', () => {
 		const { sender, recipients } = await startRelayWithDelayedAuth(
 			2,
 			(entry) => {
-				if (entry === 'smtp connection destroyed!' && !enqueued) {
+				if (
+					!enqueued &&
+					(entry === 'smtp connection closed.' ||
+						entry === 'smtp connection destroyed!')
+				) {
 					enqueued = true
 					sender.send(next, onSecond)
 				}
@@ -300,51 +305,6 @@ describe('Client Integration', () => {
 			expect.any(Message)
 		)
 		expect(recipients).toEqual(['third@example.test'])
-	})
-
-	it('does not close the replacement when the first login reports unsupported AUTH', async () => {
-		let replacementReady: Promise<void> | undefined
-		const { sender } = await startRelayWithDelayedAuth(1)
-		const login = sender.smtp.login.bind(sender.smtp)
-		// Replace the connection after login has the unsupported-AUTH result,
-		// but before the client receives it and decides which session to close.
-		vi.spyOn(sender.smtp, 'login').mockImplementationOnce((done) =>
-			login((err) => {
-				sender.smtp.close(true)
-				replacementReady = new Promise<void>((resolve, reject) =>
-					sender.smtp.connect((err) => (err ? reject(err) : resolve()))
-				)
-				done(err)
-			})
-		)
-		await expect(
-			sender.sendAsync({
-				from: 'from@example.test',
-				to: 'first@example.test',
-				subject: 'first',
-				text: 'first',
-			})
-		).rejects.toMatchObject({ code: SMTPErrorStates.AUTHNOTSUPPORTED })
-		expect(replacementReady).toBeDefined()
-		await replacementReady
-		expect(sender.smtp.state()).toBe(SMTPState.CONNECTED)
-	})
-
-	it('client has a default connection timeout', () => {
-		const connectionOptions = {
-			user: 'username',
-			password: 'password',
-			host: '127.0.0.1',
-			port: 1234,
-			timeout: undefined as number | null | undefined,
-		}
-		expect(new SMTPClient(connectionOptions).smtp.timeout).toBe(DEFAULT_TIMEOUT)
-
-		connectionOptions.timeout = null
-		expect(new SMTPClient(connectionOptions).smtp.timeout).toBe(DEFAULT_TIMEOUT)
-
-		connectionOptions.timeout = undefined
-		expect(new SMTPClient(connectionOptions).smtp.timeout).toBe(DEFAULT_TIMEOUT)
 	})
 
 	it('client deduplicates recipients', () => {
@@ -451,6 +411,6 @@ describe('Client Integration', () => {
 		await expect(
 			greylistClient.sendAsync(new Message(msg))
 		).resolves.toBeDefined()
-		greylistClient.smtp.close()
+		greylistClient.close()
 	})
 })

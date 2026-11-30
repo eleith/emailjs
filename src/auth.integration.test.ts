@@ -84,11 +84,9 @@ function send({
 			}
 
 			const client = new SMTPClient(options)
-			// @ts-expect-error private
-			client.smtp.sock?.on('error', () => {}) // Prevent crash
 
 			client.send(new Message(msg), (err) => {
-				client.smtp.close()
+				client.close()
 				server.close(() => {
 					if (err) {
 						reject(err)

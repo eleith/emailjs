@@ -9,10 +9,14 @@ interface DataBody {
 }
 
 export class DataTransfer {
+	readonly #smtp: SMTPConnection
+
 	constructor(
-		private readonly smtp: SMTPConnection,
+		smtp: SMTPConnection,
 		private readonly stillAttached: () => boolean
-	) {}
+	) {
+		this.#smtp = smtp
+	}
 
 	private disconnected() {
 		return SMTPError.create(
@@ -26,7 +30,7 @@ export class DataTransfer {
 		const finish: Result = (err) => {
 			if (finished) return
 			finished = true
-			this.smtp.off('close', onClose)
+			this.#smtp.off('close', onClose)
 			done(err)
 		}
 		const onClose = () => {
@@ -34,7 +38,7 @@ export class DataTransfer {
 			if (!this.stillAttached())
 				queueMicrotask(() => finish(this.disconnected()))
 		}
-		this.smtp.on('close', onClose)
+		this.#smtp.on('close', onClose)
 		if (this.stillAttached()) start(finish)
 		else finish(this.disconnected())
 	}
@@ -46,14 +50,14 @@ export class DataTransfer {
 			if (!err || !this.stillAttached()) return done(err)
 			this.untilClose(
 				() => done(err),
-				(reply) => this.smtp.rset(reply)
+				(reply) => this.#smtp.rset(reply)
 			)
 		}, send)
 	}
 
 	open(done: Result) {
 		this.runDataCommand(
-			(reply) => this.smtp.data(reply),
+			(reply) => this.#smtp.data(reply),
 			(err) => done(err || (this.stillAttached() ? null : this.disconnected()))
 		)
 	}
@@ -64,13 +68,13 @@ export class DataTransfer {
 			(err) => {
 				acceptingChunks = false
 				if (err) return done(err)
-				this.runDataCommand((reply) => this.smtp.data_end(reply), done)
+				this.runDataCommand((reply) => this.#smtp.data_end(reply), done)
 			},
 			(finish) =>
 				produce({
 					write: (chunk) => {
 						if (!acceptingChunks) return
-						if (this.stillAttached()) this.smtp.message(chunk)
+						if (this.stillAttached()) this.#smtp.message(chunk)
 						else finish(this.disconnected())
 					},
 					end: () => {
@@ -79,7 +83,7 @@ export class DataTransfer {
 					abort: (err) => {
 						if (!acceptingChunks) return
 						acceptingChunks = false
-						if (this.stillAttached()) this.smtp.close()
+						if (this.stillAttached()) this.#smtp.close()
 						finish(err)
 					},
 				})

@@ -4,9 +4,8 @@ import { Socket } from 'net'
 import { SMTPConnection, DEFAULT_TIMEOUT, SMTPState } from './connection.js'
 
 describe('SMTPConnection (Unit)', () => {
-	it('initializes with default options', () => {
-		const conn = new SMTPConnection()
-		expect(conn.timeout).toBe(DEFAULT_TIMEOUT)
+	it.each([undefined, null])('uses the default timeout for %s', (timeout) => {
+		expect(new SMTPConnection({ timeout }).timeout).toBe(DEFAULT_TIMEOUT)
 	})
 
 	it('initializes with custom options', () => {
@@ -72,10 +71,11 @@ describe('SMTPConnection (Unit)', () => {
 		expect(err.previous.message).not.toContain('private')
 	})
 
-	it('accepts a custom logger', () => {
-		const logger = () => {}
+	it('passes entries to a custom logger', () => {
+		const logger = vi.fn()
 		const conn = new SMTPConnection({ logger })
-		expect((conn as unknown as { log: unknown }).log).toBe(logger)
+		conn.message('body')
+		expect(logger).toHaveBeenCalledWith('no socket to write to')
 	})
 
 	it('initializes with ssl as object', () => {

@@ -199,7 +199,8 @@ export class SMTPConnection extends EventEmitter {
 		this.password = () => password as string
 
 		if (typeof logger === 'function') {
-			this.log = logger
+			// A logger receives entries, not the live connection as its receiver.
+			this.log = logger.bind(undefined)
 		}
 	}
 
@@ -346,7 +347,7 @@ export class SMTPConnection extends EventEmitter {
 			}
 			this.resetTransport(socket)
 			transport = this.activeTransport!
-			startSession(this, () => this.transport)
+			startSession(this)
 			this.watchSmtpReplies(socket)
 		} catch (err) {
 			// Invalid dial or timeout options can fail before any reply listener exists.

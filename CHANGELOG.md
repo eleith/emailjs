@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `SMTPClient.close()` closes the current connection. Later sends reconnect automatically.
 
+### Breaking
+
+- Removed `client.smtp`. Use `client.close()` for cleanup or create a separate `SMTPConnection` to issue SMTP commands directly.
+- Failed setup now closes the connection before invoking the send callback. `SMTPClient` subclasses no longer have a `ready` flag.
+- SMTP loggers receive entries without the connection bound as `this`.
+
 ## [5.0.6] - 2026-11-30
 
 ### Security
