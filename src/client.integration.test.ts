@@ -153,12 +153,31 @@ describe('Client Integration', () => {
 		return { sender, recipients, relay }
 	}
 
+	it('opens and authenticates a fresh connection on the first send after client.close()', async () => {
+		const { sender, recipients, relay } = await startRelayWithDelayedAuth(0)
+		const connect = vi.spyOn(relay, 'onConnect')
+		const auth = vi.spyOn(relay, 'onAuth')
+		const mail = {
+			from: 'from@example.test',
+			subject: 'reuse client',
+			text: 'body',
+		}
+
+		await sender.sendAsync({ ...mail, to: 'first@example.test' })
+		sender.close()
+		await sender.sendAsync({ ...mail, to: 'next@example.test' })
+
+		expect(connect).toHaveBeenCalledTimes(2)
+		expect(auth).toHaveBeenCalledTimes(2)
+		expect(recipients).toEqual(['first@example.test', 'next@example.test'])
+	})
+
 	it.each(['onConnect', 'onMailFrom'] as const)(
 		'explicit close during %s fails only the active delivery',
 		async (hook) => {
 			const { sender, recipients, relay } = await startRelayWithDelayedAuth(0)
 			// Close before the relay sends the banner / acknowledges MAIL FROM.
-			vi.spyOn(relay, hook).mockImplementationOnce(() => sender.smtp.close())
+			vi.spyOn(relay, hook).mockImplementationOnce(() => sender.close())
 			const headers = { from: 'from@example.test', text: 'queued mail' }
 			const first = new Message({ ...headers, to: 'first@example.test' })
 			const next = new Message({ ...headers, to: 'next@example.test' })

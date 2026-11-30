@@ -18,7 +18,7 @@ async function sendTextEmail() {
 	} catch (error) {
 		console.error('Failed to send text email:', error)
 	} finally {
-		client.smtp.close()
+		client.close()
 	}
 }
 
