@@ -5,58 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Changed
-
-- `SMTPClient.queue` now contains only waiting messages, including during connection setup.
-- `SMTPConnection.connect()` reports synchronous dial errors through its callback instead of throwing.
-- Group the steps for each SMTP authentication mechanism together internally.
-  Mechanism preference, wire commands, and login callbacks are unchanged.
+## [5.0.6] - 2026-11-30
 
 ### Security
 
-- Keep the failure category, but omit command, reply, and transport error text
-  from failed AUTH exchanges so returned errors do not expose credentials.
-- Verify the SMTP relay's certificate and hostname before resuming SMTP over
-  STARTTLS. Thanks to Dickson Wu for reporting the issue.
+- Verify the relay certificate and hostname before resuming SMTP over STARTTLS. Thanks to Dickson Wu for reporting the issue.
+- Omit credential-bearing text from returned AUTH errors while preserving the error category.
 
 ### Fixed
 
-- Closing during a TCP dial no longer risks an unhandled connection-refused error.
-- Closing an SMTP connection now completes pending callbacks so queued mail can proceed.
-- Keep a message stream’s DATA bytes, terminator, and abort on its original
-  SMTP socket. A replacement connection cannot receive or be closed by the old
-  stream. Client subclasses that defer `super._sendmessage` should forward its
-  optional transfer argument to retain the original socket. Managed DATA handles
-  its own completion rather than dispatching its replies through `_sendsmtp`.
-- Resume queued delivery on a fresh connection when a relay rejects both EHLO
-  and fallback HELO but leaves the socket open. The failed send is not retried.
-- Complete login after an explicit EHLO without sending another greeting. Refuse
-  AUTH during a mail transaction or TLS upgrade, or after successful AUTH on
-  the same connection. Only a `235` reply establishes authentication;
-  `authorized()` recognizes successful raw AUTH as well as managed login.
-- Keep automatic HELO fallback on the connection that rejected EHLO. Like
-  managed AUTH, fallback no longer dispatches through public method overrides;
-  direct `helo()` and `command()` calls are unchanged.
-- Terminate the public `noop()` command with CRLF so the relay can reply.
-- Let queued mail reconnect when the relay offers no supported AUTH method.
-- Bind AUTH writes and retries to the original SMTP connection. A login
-  interrupted before AUTH is sent lets the intervening command finish before
-  the client opens a fresh session for queued mail.
-  Internally generated AUTH lines no longer dispatch through public `command()`
-  or `send()` overrides; direct public `command()` still calls `send()`.
-- Report `CONNECTIONCLOSED` if the session is replaced before its EHLO reply
-  is processed. If login already determined that AUTH was unsupported, preserve
-  `AUTHNOTSUPPORTED` and leave the replacement connection open.
-- Preserve queued mail when a connection or login failure callback retries a send.
-- Consume SMTP replies before notifying listeners to prevent duplicate delivery
-  when a listener processes more data synchronously.
-- Keep mail queued while an idle SMTP connection closes, then resume delivery
-  on a fresh connection.
-- Do not start idle shutdown while a message is still sending.
-- Reset SMTP connection state before calling the close logger so it can safely
-  start a new connection.
+- Queued mail can proceed after greeting or login failure, explicit close, or idle shutdown without replaying the failed message.
+- Keep authentication retries and message data on the connection that started them. A replacement cannot receive credentials or body bytes from its predecessor.
+- Complete login after an explicit EHLO. Only a `235` reply marks authentication successful, including for raw AUTH commands.
+- Closing during a TCP dial no longer risks an unhandled connection-refused error. Explicit close completes pending callbacks once without replacing a reply already received.
+- Terminate `noop()` with CRLF so the relay can reply.
+
+### Changed
+
+- `SMTPClient.queue` contains only waiting messages. `SMTPConnection.connect()` reports synchronous dial errors through its callback instead of throwing.
+- For subclasses: managed AUTH and fallback HELO bypass command overrides; direct `command()` still calls `send()`. Managed DATA bypasses `_sendsmtp`; deferred `super._sendmessage` calls should forward the optional transfer argument.
 
 ## [5.0.5] - 2026-11-16
 
