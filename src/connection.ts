@@ -4,6 +4,7 @@ import { hostname } from 'os'
 import { connect, TLSSocket } from 'tls'
 import type { ConnectionOptions } from 'tls'
 
+import { isDataTerminatorRequest } from './auth-admission.js'
 import { SMTPError, SMTPErrorStates } from './error.js'
 import { DataTransfer } from './smtp-data.js'
 import { SMTPResponseMonitor } from './response.js'
@@ -405,6 +406,9 @@ export class SMTPConnection extends EventEmitter {
 		sendRequest: SmtpRequestSender = (line, onReply) => this.send(line, onReply)
 	) {
 		const commandTransport = this.transport
+		const request = cmd + CRLF
+		// A final DATA reply ends the transaction; resending its dot cannot retry delivery.
+		const canRetryGreylist = !isDataTerminatorRequest(request)
 		let greylistRetryUsed = false
 		const codesArray = Array.isArray(codes)
 			? codes
@@ -431,6 +435,7 @@ export class SMTPConnection extends EventEmitter {
 				if (codesArray.indexOf(code) !== -1) {
 					caller(callback, err, msg.data, msg.message)
 				} else if (
+					canRetryGreylist &&
 					(code === 450 || code === 451) &&
 					msg.message?.toLowerCase().includes('greylist') &&
 					!greylistRetryUsed
@@ -445,7 +450,7 @@ export class SMTPConnection extends EventEmitter {
 									SMTPErrorStates.CONNECTIONCLOSED
 								)
 							)
-						sendRequest(cmd + CRLF, response)
+						sendRequest(request, response)
 					}
 					if (commandTransport)
 						commandTransport.retryAfter(GREYLIST_DELAY, retry)
@@ -468,7 +473,7 @@ export class SMTPConnection extends EventEmitter {
 			}
 		}
 
-		sendRequest(cmd + CRLF, response)
+		sendRequest(request, response)
 	}
 
 	public helo(

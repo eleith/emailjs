@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   terminate DATA early. Low-level `SMTPConnection.message()` writes remain raw.
   Thanks to Tran Do Duy Quang for reporting the issue.
 
+### Fixed
+
+- Report final DATA greylist rejections without resending the terminator.
+
 ## [6.0.0] - 2026-11-30
 
 ### Added
