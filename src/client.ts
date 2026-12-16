@@ -259,11 +259,16 @@ export class SMTPClient {
 		transfer = this.#smtp.captureDataTransfer()
 	) {
 		transfer.stream(
-			(body) => {
+			() => {
 				const stream = stack.message.stream()
-				stream.on('data', body.write)
-				stream.on('end', body.end)
-				stream.on('error', body.abort)
+				return {
+					start(body) {
+						stream.on('error', body.abort)
+						stream.once('end', body.end)
+						stream.on('data', body.write)
+					},
+					stop: () => stream.cancel?.(),
+				}
 			},
 			(err) => this._senddone(err, stack)
 		)

@@ -8,6 +8,11 @@ interface DataBody {
 	abort(err: Error): void
 }
 
+interface DataProducer {
+	start(body: DataBody): void
+	stop(): void
+}
+
 // Normalize line endings and apply RFC 5321 transparency to managed DATA.
 class DataBodyEncoder {
 	private atLineStart = true
@@ -61,7 +66,11 @@ export class DataTransfer {
 		)
 	}
 
-	private runWithCloseFallback(start: (finish: Result) => void, done: Result) {
+	private runWithCloseFallback(
+		start: (finish: Result) => void,
+		done: Result,
+		stopOnClose?: () => void
+	) {
 		let finished = false
 		const finish: Result = (err) => {
 			if (finished) return
@@ -70,10 +79,11 @@ export class DataTransfer {
 			done(err)
 		}
 		const onClose = () => {
-			// A reply already being dispatched can still settle the command
-			// after its logger calls close(). Let that reply take priority.
-			if (!this.stillAttached())
-				queueMicrotask(() => finish(this.disconnected()))
+			if (this.stillAttached()) return
+			// Stop producing now, but let a reply or error already being dispatched
+			// settle the transfer before the fallback reports a disconnect.
+			queueMicrotask(() => finish(this.disconnected()))
+			stopOnClose?.()
 		}
 		this.#smtp.on('close', onClose)
 		if (this.stillAttached()) start(finish)
@@ -107,20 +117,33 @@ export class DataTransfer {
 		)
 	}
 
-	stream(produce: (body: DataBody) => void, done: Result) {
+	stream(createProducer: () => DataProducer, done: Result) {
 		const encoder = new DataBodyEncoder()
 		let bodyIsActive = true
+		let producer: DataProducer | undefined
+
+		const stopProducer = () => {
+			const active = producer
+			producer = undefined
+			try {
+				active?.stop()
+			} catch {
+				// Producer cleanup must not replace the original delivery failure.
+			}
+		}
 
 		const startBody = (finish: Result) => {
+			producer = createProducer()
+			if (!this.stillAttached()) return finish(this.disconnected())
 			const abort = (err: Error) => {
 				if (!bodyIsActive) return
 				bodyIsActive = false
 				if (this.stillAttached()) this.#smtp.close()
 				finish(err)
 			}
-			produce({
+			producer.start({
 				write: (chunk) => {
-					if (!bodyIsActive) return
+					if (!bodyIsActive || !producer) return
 					if (!this.stillAttached()) return finish(this.disconnected())
 					if (typeof chunk !== 'string' && !Buffer.isBuffer(chunk)) {
 						return abort(
@@ -131,7 +154,7 @@ export class DataTransfer {
 					if (encoded.length) this.#smtp.message(encoded)
 				},
 				end: () => {
-					if (bodyIsActive) finish(null)
+					if (bodyIsActive && producer) finish(null)
 				},
 				abort,
 			})
@@ -139,13 +162,17 @@ export class DataTransfer {
 
 		const finishBody: Result = (err) => {
 			bodyIsActive = false
-			if (err) return done(err)
+			if (err) {
+				stopProducer()
+				return done(err)
+			}
+			producer = undefined
 			this.runDataCommand(
 				(reply) => this.#smtp.finishData(reply, encoder.isAtLineStart),
 				done
 			)
 		}
 
-		this.runWithCloseFallback(startBody, finishBody)
+		this.runWithCloseFallback(startBody, finishBody, stopProducer)
 	}
 }
