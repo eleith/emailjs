@@ -750,7 +750,7 @@ export class SMTPConnection extends EventEmitter {
 		this.command(`${CRLF}.`, callback)
 	}
 
-	public message(data: string) {
+	public message(data: string | Buffer) {
 		const transport = this.transport
 		if (transport) {
 			transport.writeBody(data)

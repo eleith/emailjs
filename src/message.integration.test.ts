@@ -134,6 +134,17 @@ describe('Message Integration', () => {
 		expect(mail.messageId).toBe('<' + msg['message-id'] + '>')
 	})
 
+	it('preserves leading dots in the delivered text', async () => {
+		const mail = await send({
+			subject: 'dot transparency',
+			from: 'sender@example.test',
+			to: 'recipient@example.test',
+			text: '.first\r\n.\r\n..second\n.\nlast.line',
+		})
+
+		expect(mail.text).toBe('.first\n.\n..second\n.\nlast.line\n\n\n')
+	})
+
 	it('null text message', async () => {
 		const msg = {
 			subject: 'this is a test TEXT message from emailjs',

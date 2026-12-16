@@ -100,7 +100,7 @@ export class SmtpTransport {
 		}
 	}
 
-	writeBody(data: string) {
+	writeBody(data: string | Buffer) {
 		this.pauseGreetingWhile(() => this.log(data))
 		if (!this.isAttached(this)) return
 		if (this.pendingReplyHandlers.size) this.auth.overlap()
@@ -108,7 +108,7 @@ export class SmtpTransport {
 		this.write(data)
 	}
 
-	private write(data: string) {
+	private write(data: string | Buffer) {
 		if (!this.isAttached(this)) return
 		this.writeCount++
 		this.socket.write(data)
