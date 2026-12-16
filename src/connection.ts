@@ -749,10 +749,15 @@ export class SMTPConnection extends EventEmitter {
 		this.command('data', callback, [354])
 	}
 
+	/** @internal Complete DATA, adding a line ending only if needed. */
+	finishData(callback: CommandCallback, atLineStart = false) {
+		this.command(atLineStart ? '.' : `${CRLF}.`, callback)
+	}
+
 	public data_end(
 		callback: (err: Error | null | undefined, data?: unknown) => void
 	) {
-		this.command(`${CRLF}.`, callback)
+		this.finishData(callback)
 	}
 
 	public message(data: string | Buffer) {

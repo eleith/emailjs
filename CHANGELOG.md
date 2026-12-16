@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ### Fixed
 
 - Report final DATA greylist rejections without resending the terminator.
+- Avoid adding an extra blank line when the message already ends in CRLF.
 
 ## [6.0.0] - 2026-11-30
 

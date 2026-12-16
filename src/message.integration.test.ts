@@ -127,7 +127,7 @@ describe('Message Integration', () => {
 		}
 
 		const mail = await send(msg)
-		expect(mail.text).toBe(msg.text + '\n\n\n')
+		expect(mail.text).toBe(msg.text + '\n\n')
 		expect(mail.subject).toBe(msg.subject)
 		expect(mail.from?.text).toBe(msg.from)
 		expect(mail.to?.text).toBe(msg.to)
@@ -142,7 +142,7 @@ describe('Message Integration', () => {
 			text: '.first\r\n.\r\n..second\n.\nlast.line',
 		})
 
-		expect(mail.text).toBe('.first\n.\n..second\n.\nlast.line\n\n\n')
+		expect(mail.text).toBe('.first\n.\n..second\n.\nlast.line\n\n')
 	})
 
 	it('null text message', async () => {
@@ -155,7 +155,7 @@ describe('Message Integration', () => {
 		}
 
 		const mail = await send(msg)
-		expect(mail.text).toBe('\n\n\n')
+		expect(mail.text).toBe('\n\n')
 	})
 
 	it('empty text message', async () => {
@@ -168,7 +168,7 @@ describe('Message Integration', () => {
 		}
 
 		const mail = await send(msg)
-		expect(mail.text).toBe('\n\n\n')
+		expect(mail.text).toBe('\n\n')
 	})
 
 	it('simple unicode text message', async () => {
@@ -180,7 +180,7 @@ describe('Message Integration', () => {
 		}
 
 		const mail = await send(msg)
-		expect(mail.text).toBe(msg.text + '\n\n\n')
+		expect(mail.text).toBe(msg.text + '\n\n')
 		expect(mail.subject).toBe(msg.subject)
 		expect(mail.from?.text).toBe(msg.from.replace('zelda✓', '"zelda✓"'))
 		expect(mail.to?.text).toBe(msg.to.replace('gannon✓', '"gannon✓"'))
@@ -194,7 +194,7 @@ describe('Message Integration', () => {
 		}
 
 		const mail = await send(msg)
-		expect(mail.text).toBe(msg.text.replace(/\r/g, '') + '\n\n\n')
+		expect(mail.text).toBe(msg.text.replace(/\r/g, '') + '\n\n')
 		expect(mail.subject).toBe(msg.subject)
 		expect(mail.from?.text).toBe(msg.from)
 		expect(mail.to?.text).toBe(msg.to)
