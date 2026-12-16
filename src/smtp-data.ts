@@ -13,6 +13,10 @@ class DataBodyEncoder {
 	private atLineStart = true
 	private skipLeadingLF = false
 
+	get isAtLineStart() {
+		return this.atLineStart
+	}
+
 	encode(chunk: string | Buffer) {
 		if (typeof chunk === 'string') return this.encodeText(chunk)
 
@@ -136,7 +140,10 @@ export class DataTransfer {
 		const finishBody: Result = (err) => {
 			bodyIsActive = false
 			if (err) return done(err)
-			this.runDataCommand((reply) => this.#smtp.data_end(reply), done)
+			this.runDataCommand(
+				(reply) => this.#smtp.finishData(reply, encoder.isAtLineStart),
+				done
+			)
 		}
 
 		this.runWithCloseFallback(startBody, finishBody)

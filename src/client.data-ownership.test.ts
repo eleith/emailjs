@@ -223,6 +223,19 @@ it('dot-stuffs DATA across chunks and writes the final terminator separately', (
 	expect(d.done).toHaveBeenCalledExactlyOnceWith(null, d.message)
 })
 
+it.each([
+	{ scenario: 'a complete last line', chunk: 'body\r\n', body: ['body\r\n'] },
+	{ scenario: 'a normalized last line', chunk: 'body\r', body: ['body\r\n'] },
+	{ scenario: 'an empty body', chunk: '', body: [] },
+])('does not add a blank line after $scenario', ({ chunk, body }) => {
+	const d = startDelivery()
+	d.stream.emit('data', chunk)
+	d.stream.emit('end')
+	expect(d.a.lines()).toEqual([...data, ...body, '.\r\n'])
+	d.a.reply('250 accepted')
+	expect(d.done).toHaveBeenCalledExactlyOnceWith(null, d.message)
+})
+
 it('preserves Buffer bytes and shares line state with string chunks', () => {
 	const d = startDelivery()
 	const chunks = [
@@ -302,7 +315,7 @@ it('preserves acceptance when the final 250 logger closes the session', async ()
 
 it.each([
 	{ code: 450, body: 'body', terminator: dot },
-	{ code: 451, body: 'body', terminator: dot },
+	{ code: 451, body: 'body\r\n', terminator: '.\r\n' },
 ])(
 	'reports a final $code greylist rejection without resending the terminator',
 	({ code, body, terminator }) => {

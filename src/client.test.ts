@@ -24,7 +24,7 @@ function scriptedRelay(client: SMTPClient) {
 				reply('250 recipient')
 				reply('354 continue')
 				await setImmediate() // Let the real message stream finish.
-				expect(write).toHaveBeenLastCalledWith('\r\n.\r\n')
+				expect(write).toHaveBeenLastCalledWith('.\r\n')
 				reply('250 accepted')
 			},
 		}
