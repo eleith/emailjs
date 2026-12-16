@@ -105,8 +105,12 @@ export class AuthAdmission {
 	}
 }
 
-// Inspect only a single command. DATA's helper prefixes its dot with CRLF.
+export function isDataTerminatorRequest(line: string) {
+	return line === dataTerminator || line === '.\r\n'
+}
+
+// Inspect only a single command. DATA's helper can prefix its dot with CRLF.
 export function requestVerb(line: string) {
-	if (line === dataTerminator || line === '.\r\n') return '.'
+	if (isDataTerminatorRequest(line)) return '.'
 	return /^([a-z]+)(?: [^\r\n]*)?\r\n$/i.exec(line)?.[1].toUpperCase() ?? ''
 }

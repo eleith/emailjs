@@ -300,6 +300,36 @@ it('preserves acceptance when the final 250 logger closes the session', async ()
 	expect(d.done).toHaveBeenCalledExactlyOnceWith(null, d.message)
 })
 
+it.each([
+	{ code: 450, body: 'body', terminator: dot },
+	{ code: 451, body: 'body', terminator: dot },
+])(
+	'reports a final $code greylist rejection without resending the terminator',
+	({ code, body, terminator }) => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+		onTestFinished(() => {
+			vi.useRealTimers()
+		})
+		const d = startDelivery()
+		d.stream.emit('data', body)
+		d.stream.emit('end')
+		const rejection = `${code} greylisted after DATA`
+		d.a.reply(rejection)
+		const reset = [...data, body, terminator, 'rset\r\n']
+		expect(d.a.lines()).toEqual(reset)
+		d.a.reply('250 reset')
+		expect(d.done).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				code: SMTPErrorStates.BADRESPONSE,
+				smtp: expect.stringContaining(rejection),
+			}),
+			d.message
+		)
+		// If a retry was also scheduled, it must not interrupt the next envelope.
+		d.acceptNext(d.a, reset, () => vi.advanceTimersByTime(1000))
+	}
+)
+
 it.each(['attached', 'closed', 'closed during RSET'] as const)(
 	'preserves final 550 and resets only an attached original session (%s)',
 	async (session) => {
