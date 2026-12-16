@@ -3,7 +3,7 @@ import { Socket } from 'node:net'
 import { setImmediate } from 'node:timers/promises'
 import { Readable } from 'stream'
 import { SMTPClient } from './client.js'
-import { Message } from './message.js'
+import { BUFFERSIZE, Message } from './message.js'
 import { SMTPErrorStates } from './error.js'
 
 // Script just the peer: the client still opens, greets and closes its own connection.
@@ -386,6 +386,92 @@ describe('SMTPClient', () => {
 		relay.reply('250 recipient')
 		relay.reply('354 continue')
 		await expect(delivery).rejects.toThrow('stream kaboom')
+	})
+
+	it('stops consuming a caller-owned attachment when the relay disconnects', async () => {
+		const client = new SMTPClient({})
+		const peers = scriptedRelay(client)
+		const attachment = new Readable({
+			read() {
+				// Leave a read pending until the relay disconnects.
+			},
+		})
+		const reportError = vi.fn()
+		attachment.on('error', reportError)
+		onTestFinished(() => {
+			attachment.destroy()
+		})
+		const delivery = client.sendAsync({
+			from: 'sender@example.test',
+			to: 'recipient@example.test',
+			subject: 'Interrupted attachment',
+			text: 'body',
+			attachment: { stream: attachment, name: 'paused.txt' },
+		})
+		const failed = expect(delivery).rejects.toMatchObject({
+			code: SMTPErrorStates.CONNECTIONCLOSED,
+		})
+		const [relay] = peers
+		relay.greet()
+		relay.reply('250 sender')
+		relay.reply('250 recipient')
+		relay.reply('354 continue')
+		await setImmediate()
+		expect(attachment.readableFlowing).toBe(true)
+		expect(attachment.listenerCount('data')).toBe(1)
+
+		relay.disconnect()
+		await failed
+		expect(attachment.readableFlowing).toBe(false)
+		expect(attachment.listenerCount('data')).toBe(0)
+		expect(attachment.destroyed).toBe(false)
+		// The caller can remove its temporary handler before the pending read fails.
+		attachment.off('error', reportError)
+		expect(() =>
+			attachment.emit('error', new Error('late read error'))
+		).not.toThrow()
+	})
+
+	it('does not start the next attachment when a body write closes the connection', async () => {
+		const client = new SMTPClient({
+			logger(entry) {
+				if (typeof entry === 'string' && entry.includes('multipart/mixed')) {
+					client.close()
+				}
+			},
+		})
+		const peers = scriptedRelay(client)
+		const nextAttachment = new Readable({ read: vi.fn() })
+		const subscribed = vi.fn()
+		nextAttachment.on('newListener', (event) => {
+			if (event === 'data') subscribed()
+		})
+		onTestFinished(() => {
+			nextAttachment.destroy()
+		})
+
+		const delivery = client.sendAsync(
+			new Message({
+				from: 'sender@example.test',
+				to: 'recipient@example.test',
+				text: 'body',
+				attachment: [
+					// Flush the MIME buffer once before rendering the next attachment.
+					{ data: 'A'.repeat(BUFFERSIZE), encoded: true, name: 'first.txt' },
+					{ stream: nextAttachment, name: 'never-started.txt' },
+				],
+			})
+		)
+		const [relay] = peers
+		relay.greet()
+		relay.reply('250 sender')
+		relay.reply('250 recipient')
+		relay.reply('354 continue')
+		await expect(delivery).rejects.toMatchObject({
+			code: SMTPErrorStates.CONNECTIONCLOSED,
+		})
+		expect(subscribed).not.toHaveBeenCalled()
+		expect(relay.write).toHaveBeenLastCalledWith('data\r\n')
 	})
 
 	it('client creates message stack with default callback', () => {
