@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- Apply SMTP dot-stuffing to `SMTPClient` deliveries so message text cannot
+  terminate DATA early. Low-level `SMTPConnection.message()` writes remain raw.
+  Thanks to Tran Do Duy Quang for reporting the issue.
+
 ## [6.0.0] - 2026-11-30
 
 ### Added

@@ -3,9 +3,41 @@ import { SMTPError, SMTPErrorStates } from './error.js'
 
 type Result = (err?: Error | null) => void
 interface DataBody {
-	write(chunk: string): void
+	write(chunk: unknown): void
 	end(): void
 	abort(err: Error): void
+}
+
+// Normalize line endings and apply RFC 5321 transparency to managed DATA.
+class DataBodyEncoder {
+	private atLineStart = true
+	private skipLeadingLF = false
+
+	encode(chunk: string | Buffer) {
+		if (typeof chunk === 'string') return this.encodeText(chunk)
+
+		// Latin-1 maps bytes one-to-one, so ASCII framing can be escaped
+		// without decoding or changing non-ASCII bytes across chunks.
+		return Buffer.from(this.encodeText(chunk.toString('latin1')), 'latin1')
+	}
+
+	private encodeText(chunk: string) {
+		// A CR at the end of the previous chunk already emitted a CRLF.
+		if (this.skipLeadingLF && chunk.startsWith('\n')) {
+			chunk = chunk.slice(1)
+			this.skipLeadingLF = false
+		}
+		if (!chunk) return ''
+
+		const extraLeadingDot = this.atLineStart && chunk.startsWith('.') ? '.' : ''
+		this.skipLeadingLF = chunk.endsWith('\r')
+		this.atLineStart = this.skipLeadingLF || chunk.endsWith('\n')
+		const escapedLines = chunk.replace(
+			/(?:\r\n?|\n)(\.?)/g,
+			(_match, leadingDot: string) => (leadingDot ? '\r\n..' : '\r\n')
+		)
+		return extraLeadingDot + escapedLines
+	}
 }
 
 export class DataTransfer {
@@ -63,6 +95,7 @@ export class DataTransfer {
 	}
 
 	stream(produce: (body: DataBody) => void, done: Result) {
+		const encoder = new DataBodyEncoder()
 		let acceptingChunks = true
 		this.untilClose(
 			(err) => {
@@ -70,23 +103,31 @@ export class DataTransfer {
 				if (err) return done(err)
 				this.runDataCommand((reply) => this.#smtp.data_end(reply), done)
 			},
-			(finish) =>
+			(finish) => {
+				const abort = (err: Error) => {
+					if (!acceptingChunks) return
+					acceptingChunks = false
+					if (this.stillAttached()) this.#smtp.close()
+					finish(err)
+				}
 				produce({
 					write: (chunk) => {
 						if (!acceptingChunks) return
-						if (this.stillAttached()) this.#smtp.message(chunk)
-						else finish(this.disconnected())
+						if (!this.stillAttached()) return finish(this.disconnected())
+						if (typeof chunk !== 'string' && !Buffer.isBuffer(chunk)) {
+							return abort(
+								new TypeError('SMTP DATA chunks must be strings or Buffers')
+							)
+						}
+						const encoded = encoder.encode(chunk)
+						if (encoded.length) this.#smtp.message(encoded)
 					},
 					end: () => {
 						if (acceptingChunks) finish(null)
 					},
-					abort: (err) => {
-						if (!acceptingChunks) return
-						acceptingChunks = false
-						if (this.stillAttached()) this.#smtp.close()
-						finish(err)
-					},
+					abort,
 				})
+			}
 		)
 	}
 }

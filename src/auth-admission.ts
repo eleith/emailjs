@@ -40,7 +40,7 @@ export class AuthAdmission {
 		if (!/^[^\r\n]*\r\n$/.test(line)) this.phase = 'unknown'
 	}
 
-	untrackedWrite(chunk: string) {
+	untrackedWrite(chunk: string | Buffer) {
 		if (this.phase !== 'body' || typeof chunk !== 'string') {
 			this.phase = 'unknown'
 			return

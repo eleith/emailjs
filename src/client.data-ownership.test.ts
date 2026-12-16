@@ -197,6 +197,71 @@ it.each(['after 354', 'in the 354 logger'] as const)(
 	}
 )
 
+it('dot-stuffs DATA across chunks and writes the final terminator separately', () => {
+	const d = startDelivery()
+	const chunks = [
+		'.',
+		'first\r',
+		'',
+		'\n',
+		'\n',
+		'.',
+		'\r\n..next',
+		'\nmid',
+		'.line\r',
+		'.',
+	]
+	for (const chunk of chunks) d.stream.emit('data', chunk)
+	const bodyWrites = d.a.lines().slice(data.length)
+	expect(bodyWrites.join('')).toBe(
+		'..first\r\n\r\n..\r\n...next\r\nmid.line\r\n..'
+	)
+	d.stream.emit('end')
+	expect(d.a.lines()).toEqual([...data, ...bodyWrites, dot])
+	expect(d.done).not.toHaveBeenCalled()
+	d.a.reply('250 accepted')
+	expect(d.done).toHaveBeenCalledExactlyOnceWith(null, d.message)
+})
+
+it('preserves Buffer bytes and shares line state with string chunks', () => {
+	const d = startDelivery()
+	const chunks = [
+		'first\r',
+		Buffer.from([0x0a, 0x2e, 0xe2]), // LF, dot, and the first byte of €
+		Buffer.from([0x82, 0xac, 0xff, 0x0d]), // remaining bytes, a raw byte, and CR
+		'\n.last',
+	]
+	for (const chunk of chunks) d.stream.emit('data', chunk)
+	const bodyWrites = d.a.lines().slice(data.length)
+	const bytes = Buffer.concat(
+		bodyWrites.map((chunk) =>
+			typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+		)
+	)
+	expect(bytes).toEqual(
+		Buffer.concat([
+			Buffer.from('first\r\n..'),
+			Buffer.from([0xe2, 0x82, 0xac, 0xff]),
+			Buffer.from('\r\n..last'),
+		])
+	)
+	d.stream.emit('end')
+	expect(d.a.lines()).toEqual([...data, ...bodyWrites, dot])
+	d.a.reply('250 accepted')
+	expect(d.done).toHaveBeenCalledExactlyOnceWith(null, d.message)
+})
+
+it('aborts an active delivery on an unsupported DATA chunk without throwing', async () => {
+	const d = startDelivery()
+	d.stream.emit('data', 'partial body')
+	expect(() => d.stream.emit('data', {})).not.toThrow()
+	await d.finishNext([...data, 'partial body'], () => d.stream.emit('end'))
+	expect(d.done).toHaveBeenCalledExactlyOnceWith(
+		expect.any(TypeError),
+		d.message
+	)
+})
+
 it('does not write the terminator after close between the last chunk and end', async () => {
 	const d = startDelivery()
 	d.stream.emit('data', 'last chunk')
