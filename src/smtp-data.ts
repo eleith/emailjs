@@ -57,7 +57,7 @@ export class DataTransfer {
 		)
 	}
 
-	private untilClose(done: Result, start: (finish: Result) => void) {
+	private runWithCloseFallback(start: (finish: Result) => void, done: Result) {
 		let finished = false
 		const finish: Result = (err) => {
 			if (finished) return
@@ -66,7 +66,8 @@ export class DataTransfer {
 			done(err)
 		}
 		const onClose = () => {
-			// A final reply may already be in its logger. Let it settle first.
+			// A reply already being dispatched can still settle the command
+			// after its logger calls close(). Let that reply take priority.
 			if (!this.stillAttached())
 				queueMicrotask(() => finish(this.disconnected()))
 		}
@@ -75,59 +76,69 @@ export class DataTransfer {
 		else finish(this.disconnected())
 	}
 
-	// DATA and its terminator determine the delivery result. RSET is only
-	// cleanup: whether it replies or the socket closes, report the original error.
 	private runDataCommand(send: (reply: Result) => void, done: Result) {
-		this.untilClose((err) => {
+		this.runWithCloseFallback(send, (err) => {
 			if (!err || !this.stillAttached()) return done(err)
-			this.untilClose(
-				() => done(err),
-				(reply) => this.#smtp.rset(reply)
-			)
-		}, send)
+			this.resetAfterDataFailure(err, done)
+		})
+	}
+
+	private resetAfterDataFailure(dataError: Error, done: Result) {
+		// RSET is only cleanup. Always report the original DATA failure.
+		this.runWithCloseFallback(
+			(reply) => this.#smtp.rset(reply),
+			() => done(dataError)
+		)
 	}
 
 	open(done: Result) {
 		this.runDataCommand(
 			(reply) => this.#smtp.data(reply),
-			(err) => done(err || (this.stillAttached() ? null : this.disconnected()))
+			(err) => {
+				if (err) return done(err)
+				// Unlike final acceptance, a 354 needs the socket to stay open.
+				if (!this.stillAttached()) return done(this.disconnected())
+				done(null)
+			}
 		)
 	}
 
 	stream(produce: (body: DataBody) => void, done: Result) {
 		const encoder = new DataBodyEncoder()
-		let acceptingChunks = true
-		this.untilClose(
-			(err) => {
-				acceptingChunks = false
-				if (err) return done(err)
-				this.runDataCommand((reply) => this.#smtp.data_end(reply), done)
-			},
-			(finish) => {
-				const abort = (err: Error) => {
-					if (!acceptingChunks) return
-					acceptingChunks = false
-					if (this.stillAttached()) this.#smtp.close()
-					finish(err)
-				}
-				produce({
-					write: (chunk) => {
-						if (!acceptingChunks) return
-						if (!this.stillAttached()) return finish(this.disconnected())
-						if (typeof chunk !== 'string' && !Buffer.isBuffer(chunk)) {
-							return abort(
-								new TypeError('SMTP DATA chunks must be strings or Buffers')
-							)
-						}
-						const encoded = encoder.encode(chunk)
-						if (encoded.length) this.#smtp.message(encoded)
-					},
-					end: () => {
-						if (acceptingChunks) finish(null)
-					},
-					abort,
-				})
+		let bodyIsActive = true
+
+		const startBody = (finish: Result) => {
+			const abort = (err: Error) => {
+				if (!bodyIsActive) return
+				bodyIsActive = false
+				if (this.stillAttached()) this.#smtp.close()
+				finish(err)
 			}
-		)
+			produce({
+				write: (chunk) => {
+					if (!bodyIsActive) return
+					if (!this.stillAttached()) return finish(this.disconnected())
+					if (typeof chunk !== 'string' && !Buffer.isBuffer(chunk)) {
+						return abort(
+							new TypeError('SMTP DATA chunks must be strings or Buffers')
+						)
+					}
+					const encoded = encoder.encode(chunk)
+					if (encoded.length) this.#smtp.message(encoded)
+				},
+				end: () => {
+					if (bodyIsActive) finish(null)
+				},
+				abort,
+			})
+		}
+
+		const finishBody: Result = (err) => {
+			bodyIsActive = false
+			if (err) return done(err)
+			this.runDataCommand((reply) => this.#smtp.data_end(reply), done)
+		}
+
+		this.runWithCloseFallback(startBody, finishBody)
 	}
 }
