@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'vitest'
-import { Readable } from 'stream'
+import { setImmediate } from 'node:timers/promises'
+import { describe, it, expect, vi } from 'vitest'
+import { PassThrough, Readable } from 'stream'
 import { simpleParser } from 'mailparser'
 import { Message } from './message.js'
 
@@ -104,6 +105,78 @@ describe('Message', () => {
 		const { isValid, validationError } = msg.checkValidity()
 		expect(isValid).toBe(false)
 		expect(validationError).toContain('stream is not readable')
+	})
+
+	it('reports an attachment stream that closes before ending', async () => {
+		const stream = new Readable({
+			read() {
+				this.destroy()
+			},
+		})
+		const message = new Message({
+			from: 'sender@example.test',
+			to: 'recipient@example.test',
+			attachment: { stream, name: 'closed.txt' },
+		})
+		await expect(message.readAsync()).rejects.toThrow(
+			'attachment stream closed before end'
+		)
+	})
+
+	it('does not resume an attachment that fails during listener registration', async () => {
+		const read = vi.fn()
+		const stream = new Readable({ read })
+		const setupError = new Error('attachment setup failed')
+		stream.on('newListener', (event) => {
+			if (event === 'data') stream.emit('error', setupError)
+		})
+		const message = new Message({
+			from: 'sender@example.test',
+			to: 'recipient@example.test',
+			attachment: { stream, name: 'not-started.txt' },
+		})
+		await expect(message.readAsync()).rejects.toBe(setupError)
+		await setImmediate()
+		expect(stream.listenerCount('data')).toBe(0)
+		expect(stream.readableFlowing).not.toBe(true)
+		expect(read).not.toHaveBeenCalled()
+		stream.destroy()
+	})
+
+	it('requires a fresh attachment stream when retrying after cancellation', async () => {
+		const stream = new PassThrough()
+		const message = new Message({
+			from: 'sender@example.test',
+			to: 'recipient@example.test',
+			attachment: { stream, name: 'one-shot.txt' },
+		})
+		const first = message.stream()
+		await setImmediate()
+		stream.write('already consumed')
+		first.cancel()
+		expect(stream.destroyed).toBe(false)
+		await expect(message.readAsync()).rejects.toThrow('has already been used')
+		stream.destroy()
+	})
+
+	it('leaves another consumer of a borrowed stream running after cancellation', async () => {
+		const stream = new PassThrough()
+		const caller = vi.fn()
+		stream.on('data', caller)
+		const producer = new Message({
+			from: 'sender@example.test',
+			to: 'recipient@example.test',
+			attachment: { stream, name: 'borrowed.txt' },
+		}).stream()
+		await setImmediate()
+		producer.cancel()
+
+		expect(stream.listeners('data')).toEqual([caller])
+		stream.write('for the caller')
+		expect(caller).toHaveBeenCalledExactlyOnceWith(
+			Buffer.from('for the caller')
+		)
+		stream.destroy()
 	})
 
 	it('reads large message body correctly', async () => {

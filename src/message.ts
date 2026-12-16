@@ -1,14 +1,13 @@
 import type { PathLike } from 'fs'
-import {
-	existsSync,
-	open as openFile,
-	close as closeFile,
-	closeSync as closeFileSync,
-	read as readFile,
-} from 'fs'
+import { existsSync } from 'fs'
 import { hostname } from 'os'
 import { Stream } from 'stream'
 import type { Readable } from 'stream'
+import {
+	createAttachmentReader,
+	type AttachmentReader,
+	type AttachmentSource,
+} from './attachment-source.js'
 import {
 	convertPersonToAddress,
 	convertRecipientsToAddress,
@@ -249,6 +248,8 @@ class MessageStream extends Stream {
 	paused = false
 	buffer: Buffer | null = Buffer.alloc(BUFFERSIZE)
 	bufferIndex = 0
+	private activeAttachment?: AttachmentReader
+	private settling = false
 
 	constructor(private message: Message) {
 		super()
@@ -272,9 +273,10 @@ class MessageStream extends Stream {
 						this.bufferIndex = 0
 					}
 
+					if (!this.buffer) return
 					const loops = Math.ceil(data.length / this.buffer.length)
 					let loop = 0
-					while (loop < loops) {
+					while (this.buffer && loop < loops) {
 						this.emit(
 							'data',
 							data.substring(
@@ -291,6 +293,7 @@ class MessageStream extends Stream {
 							'data',
 							this.buffer.toString('utf-8', 0, this.bufferIndex)
 						)
+						if (!this.buffer) return
 						this.buffer.write(data, 0)
 						this.bufferIndex = bytes
 					} else {
@@ -335,128 +338,78 @@ class MessageStream extends Stream {
 			output(data.concat([CRLF]).join(''))
 		}
 
-		const outputBase64 = (data: string, callback?: () => void) => {
-			const loops = Math.ceil(data.length / MIMECHUNK)
-			let loop = 0
-			while (loop < loops) {
-				output(data.substring(MIMECHUNK * loop, MIMECHUNK * (loop + 1)) + CRLF)
-				loop++
-			}
-			if (callback) {
-				callback()
+		const outputAttachmentLines = (data: string) => {
+			for (let i = 0; this.readable && i < data.length; i += MIMECHUNK) {
+				output(data.slice(i, i + MIMECHUNK) + CRLF)
 			}
 		}
 
-		const outputFile = (
-			attachment: MessageAttachment,
-			next: (err: NodeJS.ErrnoException | null) => void
+		const renderAttachment = (
+			source: AttachmentSource,
+			encoding: BufferEncoding,
+			blockSize: number,
+			next: () => void
 		) => {
-			const chunk = MIME64CHUNK * 16
-			const buffer = Buffer.alloc(chunk)
-
-			const inputEncoding =
-				attachment?.headers?.['content-transfer-encoding'] || 'base64'
-			const encoding =
-				inputEncoding === '7bit'
-					? 'ascii'
-					: inputEncoding === '8bit'
-						? 'binary'
-						: inputEncoding
-
-			const opened = (err: NodeJS.ErrnoException | null, fd: number) => {
-				if (err) {
-					this.emit('error', err)
-					return
-				}
-				const readBytes = (
-					err: NodeJS.ErrnoException | null,
-					bytes: number
-				) => {
-					if (err || this.readable === false) {
-						this.emit(
-							'error',
-							err || new Error('message stream was interrupted somehow!')
-						)
-						return
-					}
-					// guaranteed to be encoded without padding unless it is our last read
-					outputBase64(buffer.toString(encoding, 0, bytes), () => {
-						if (bytes == chunk) {
-							// we read a full chunk, there might be more
-							readFile(fd, buffer, 0, chunk, null, readBytes)
-						} // that was the last chunk, we are done reading the file
-						else {
-							this.removeListener('error', closeFileSync)
-							closeFile(fd, next)
-						}
-					})
-				}
-				readFile(fd, buffer, 0, chunk, null, readBytes)
-				this.once('error', closeFileSync)
-			}
-
-			openFile(attachment.path as PathLike, 'r', opened)
-		}
-
-		const outputStream = (
-			attachment: MessageAttachment,
-			callback: () => void
-		) => {
-			const { stream } = attachment
-			if (stream?.readable) {
-				let previous = Buffer.alloc(0)
-
-				stream.resume()
-
-				stream.on('end', () => {
-					outputBase64(previous.toString('base64'), callback)
-					this.removeListener('pause', stream.pause)
-					this.removeListener('resume', stream.resume)
-					this.removeListener('error', stream.resume)
-				})
-
-				stream.on('data', (buff) => {
-					// do we have bytes from a previous stream data event?
-					let buffer = Buffer.isBuffer(buff) ? buff : Buffer.from(buff)
-
-					if (previous.byteLength > 0) {
-						buffer = Buffer.concat([previous, buffer])
-					}
-
-					const padded = buffer.length % MIME64CHUNK
-					previous = Buffer.alloc(padded)
-
-					// encode as much of the buffer to base64 without empty bytes
-					if (padded > 0) {
-						// copy dangling bytes into previous buffer
-						buffer.copy(previous, 0, buffer.length - padded)
-					}
-					outputBase64(buffer.toString('base64', 0, buffer.length - padded))
-				})
-
-				stream.on('error', (err) => {
-					this.emit('error', err)
-				})
-
-				this.on('pause', () => stream.pause())
-				this.on('resume', () => stream.resume())
-				this.on('error', () => stream.resume())
-			} else {
-				this.emit('error', { message: 'stream not readable' })
-			}
+			let remainder = Buffer.alloc(0)
+			const reader = createAttachmentReader(source, {
+				write: (chunk) => {
+					const bytes = remainder.length
+						? Buffer.concat([remainder, chunk])
+						: chunk
+					// Only the last block may need Base64 padding.
+					const complete = bytes.length - (bytes.length % blockSize)
+					remainder = Buffer.from(bytes.subarray(complete))
+					outputAttachmentLines(bytes.toString(encoding, 0, complete))
+				},
+				end: () => {
+					this.activeAttachment = undefined
+					outputAttachmentLines(remainder.toString(encoding))
+					if (this.readable) next()
+				},
+				fail: (error) => this.fail(error),
+			})
+			this.activeAttachment = reader
+			reader.start(this.paused)
 		}
 
 		const outputAttachment = (
 			attachment: MessageAttachment,
-			callback: () => void
+			next: () => void
 		) => {
-			const build = attachment.path
-				? outputFile
-				: attachment.stream
-					? outputStream
-					: outputData
 			outputAttachmentHeaders(attachment)
-			build(attachment, callback)
+			if (!this.readable) return
+
+			if (attachment.path) {
+				const chunkSize = MIME64CHUNK * 16
+				const inputEncoding =
+					attachment.headers?.['content-transfer-encoding'] || 'base64'
+				const encoding =
+					inputEncoding === '7bit'
+						? 'ascii'
+						: inputEncoding === '8bit'
+							? 'binary'
+							: inputEncoding
+				renderAttachment(
+					{ path: attachment.path, chunkSize },
+					encoding,
+					chunkSize,
+					next
+				)
+			} else if (attachment.stream) {
+				renderAttachment(
+					{ stream: attachment.stream },
+					'base64',
+					MIME64CHUNK,
+					next
+				)
+			} else {
+				outputAttachmentLines(
+					attachment.encoded
+						? (attachment.data ?? '')
+						: Buffer.from(attachment.data ?? '').toString('base64')
+				)
+				if (this.readable) next()
+			}
 		}
 
 		const outputMessage = (
@@ -490,26 +443,15 @@ class MessageStream extends Stream {
 
 			if (this.message.alternative == null) {
 				outputText(this.message)
-				outputMessage(boundary, this.message.attachments, 0, close)
+				outputMessage(boundary, this.message.attachments, 0, this.finish)
 			} else {
 				outputAlternative(
 					// typescript bug; should narrow to { alternative: MessageAttachment }
 					this.message as Parameters<typeof outputAlternative>[0],
-					() => outputMessage(boundary, this.message.attachments, 0, close)
+					() =>
+						outputMessage(boundary, this.message.attachments, 0, this.finish)
 				)
 			}
-		}
-
-		const outputData = (
-			attachment: MessageAttachment,
-			callback: () => void
-		) => {
-			outputBase64(
-				attachment.encoded
-					? (attachment.data ?? '')
-					: Buffer.from(attachment.data ?? '').toString('base64'),
-				callback
-			)
 		}
 
 		const outputText = (message: Message) => {
@@ -567,34 +509,13 @@ class MessageStream extends Stream {
 			}
 		}
 
-		const close = (err?: Error) => {
-			if (err) {
-				this.emit('error', err)
-			} else {
-				this.emit(
-					'data',
-					this.buffer?.toString('utf-8', 0, this.bufferIndex) ?? ''
-				)
-				this.emit('end')
-			}
-			this.buffer = null
-			this.bufferIndex = 0
-			this.readable = false
-			this.removeAllListeners('resume')
-			this.removeAllListeners('pause')
-			this.removeAllListeners('error')
-			this.removeAllListeners('data')
-			this.removeAllListeners('end')
-		}
-
 		const outputHeaderData = () => {
 			if (this.message.attachments.length || this.message.alternative) {
 				output(`MIME-Version: 1.0${CRLF}`)
 				outputMixed()
-			} // you only have a text message!
-			else {
+			} else {
 				outputText(this.message)
-				close()
+				this.finish()
 			}
 		}
 
@@ -623,18 +544,69 @@ class MessageStream extends Stream {
 			outputHeaderData()
 		}
 
-		this.once('destroy', close)
-		process.nextTick(outputHeader)
+		this.once('destroy', (err?: Error) => {
+			if (err) this.fail(err)
+			else this.finish()
+		})
+		process.nextTick(() => {
+			if (this.readable) outputHeader()
+		})
+	}
+
+	private finish = () => {
+		this.settle(() => {
+			this.emit(
+				'data',
+				this.buffer?.toString('utf-8', 0, this.bufferIndex) ?? ''
+			)
+			if (this.readable) this.emit('end')
+		})
+	}
+
+	private fail(error: Error) {
+		this.settle(() => this.emit('error', error))
+	}
+
+	/** @internal Stop producing MIME without completing a partial message. */
+	cancel() {
+		this.releaseMessageResources()
+	}
+
+	private settle(notify: () => void) {
+		if (!this.readable || this.settling) return
+		this.settling = true
+		try {
+			notify()
+		} finally {
+			this.releaseMessageResources()
+		}
+	}
+
+	private releaseMessageResources() {
+		if (!this.readable) return
+		this.readable = false
+		this.buffer = null
+		this.bufferIndex = 0
+		const attachment = this.activeAttachment
+		this.activeAttachment = undefined
+		this.removeAllListeners('resume')
+		this.removeAllListeners('pause')
+		this.removeAllListeners('error')
+		this.removeAllListeners('data')
+		this.removeAllListeners('end')
+		attachment?.stop()
 	}
 
 	public pause() {
 		this.paused = true
 		this.emit('pause')
+		if (this.paused) this.activeAttachment?.pause()
 	}
 
 	public resume() {
 		this.paused = false
 		this.emit('resume')
+		if (!this.paused) this.activeAttachment?.resume()
 	}
 
 	public destroy() {
