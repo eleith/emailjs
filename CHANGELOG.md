@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [6.0.1] - 2026-12-16
 
 ### Security
 
@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - Report final DATA greylist rejections without resending the terminator.
 - Avoid adding an extra blank line when the message already ends in CRLF.
-- Stop consuming attachments after an interrupted delivery.
+- Stop reading attachments when delivery is interrupted without destroying
+  caller-owned streams. Use a fresh stream when retrying a delivery.
+- Read file attachments to completion even when a read returns a partial chunk.
 
 ## [6.0.0] - 2026-11-30
 
