@@ -19,6 +19,18 @@ const BCC_HEADER_FILTER = /bcc/i
 export interface PreparedMimeMessage {
 	headers: string
 	part: MimePart
+	topLevelRegularAttachments: PreparedMimeAttachment[]
+}
+
+interface MessageHeaderView {
+	header: Partial<MessageHeaders>
+	enumerableHeaderNames?: readonly string[]
+	envelopeValues?: Partial<MessageHeaders>
+}
+
+interface PreparedAttachmentTree {
+	leaf: PreparedMimeAttachment
+	part: MimePart
 }
 
 interface TextPart {
@@ -44,8 +56,8 @@ function multipart(
 
 function prepareAttachmentTree(
 	attachment: MessageAttachment,
-	prepared: Map<MessageAttachment, MimePart | null>
-): MimePart {
+	prepared: Map<MessageAttachment, PreparedAttachmentTree | null>
+): PreparedAttachmentTree {
 	const cached = prepared.get(attachment)
 	if (cached === null) throw new Error('Circular related attachments')
 	if (cached) return cached
@@ -58,20 +70,31 @@ function prepareAttachmentTree(
 	if (related) {
 		part = multipart('related', [
 			leaf,
-			...Array.from(related, (child) => prepareAttachmentTree(child, prepared)),
+			...Array.from(
+				related,
+				(child) => prepareAttachmentTree(child, prepared).part
+			),
 		])
 	}
-	prepared.set(attachment, part)
-	return part
+	const tree = { leaf, part }
+	prepared.set(attachment, tree)
+	return tree
 }
 
-function serializeMessageHeaders(headers: Partial<MessageHeaders>): string {
+function serializeMessageHeaders({
+	header,
+	enumerableHeaderNames = Object.keys(header),
+	envelopeValues,
+}: MessageHeaderView): string {
 	const fields: string[] = []
-	for (const name of Object.keys(headers)) {
+	for (const name of enumerableHeaderNames) {
 		assertValidHeaderName(name)
 		// Preserve the legacy filter, including custom names containing "bcc".
 		if (BCC_HEADER_FILTER.test(name)) continue
-		let value = headers[name]
+		let value =
+			envelopeValues && Object.hasOwn(envelopeValues, name)
+				? envelopeValues[name]
+				: header[name]
 		if (value == null) continue
 		const field = name.toLowerCase()
 		if (
@@ -97,9 +120,12 @@ export function prepareMimeMessage(
 	message: Pick<
 		Message,
 		'header' | 'content' | 'text' | 'alternative' | 'attachments'
-	>
+	>,
+	capturedHeaders?: MessageHeaderView
 ): PreparedMimeMessage {
-	let headers = serializeMessageHeaders(message.header)
+	let headers = serializeMessageHeaders(
+		capturedHeaders ?? { header: message.header }
+	)
 	const text = message.text ?? ''
 	if (typeof text !== 'string') throw new Error('Invalid MIME text body')
 	let part: MimePart = {
@@ -110,21 +136,24 @@ export function prepareMimeMessage(
 		text,
 	}
 	const { alternative, attachments } = message
-	if (alternative || attachments.length) {
-		headers += `MIME-Version: 1.0${CRLF}`
-		const prepared = new Map<MessageAttachment, MimePart | null>()
-		if (alternative) {
-			part = multipart('alternative', [
-				part,
-				prepareAttachmentTree(alternative, prepared),
-			])
-		}
-		part = multipart('mixed', [
+	if (!alternative && !attachments.length) {
+		return { headers, part, topLevelRegularAttachments: [] }
+	}
+
+	headers += `MIME-Version: 1.0${CRLF}`
+	const prepared = new Map<MessageAttachment, PreparedAttachmentTree | null>()
+	if (alternative) {
+		part = multipart('alternative', [
 			part,
-			...Array.from(attachments, (item) =>
-				prepareAttachmentTree(item, prepared)
-			),
+			prepareAttachmentTree(alternative, prepared).part,
 		])
 	}
-	return { headers, part }
+	const regular = Array.from(attachments, (item) =>
+		prepareAttachmentTree(item, prepared)
+	)
+	return {
+		headers,
+		part: multipart('mixed', [part, ...regular.map(({ part }) => part)]),
+		topLevelRegularAttachments: regular.map(({ leaf }) => leaf),
+	}
 }

@@ -1,5 +1,4 @@
 import type { PathLike } from 'fs'
-import { existsSync } from 'fs'
 import { hostname } from 'os'
 import { Stream } from 'stream'
 import type { Readable } from 'stream'
@@ -10,6 +9,10 @@ import {
 } from './attachment-source.js'
 import { getRFC2822Date } from './date.js'
 import { readMessageOptions } from './message-options.js'
+import {
+	attachmentValidationError,
+	requiredAddressHeaderError,
+} from './message-validation.js'
 import { MIMECHUNK } from './mime-attachment.js'
 import {
 	prepareMimeMessage,
@@ -126,54 +129,10 @@ export class Message {
 	}
 
 	public checkValidity() {
-		if (
-			typeof this.header.from !== 'string' &&
-			Array.isArray(this.header.from) === false
-		) {
-			return {
-				isValid: false,
-				validationError: 'Message must have a `from` header',
-			}
-		}
-
-		if (
-			typeof this.header.to !== 'string' &&
-			Array.isArray(this.header.to) === false &&
-			typeof this.header.cc !== 'string' &&
-			Array.isArray(this.header.cc) === false &&
-			typeof this.header.bcc !== 'string' &&
-			Array.isArray(this.header.bcc) === false
-		) {
-			return {
-				isValid: false,
-				validationError:
-					'Message must have at least one `to`, `cc`, or `bcc` header',
-			}
-		}
-
-		if (this.attachments.length > 0) {
-			const failed: string[] = []
-
-			this.attachments.forEach((attachment) => {
-				if (attachment.path) {
-					if (existsSync(attachment.path) === false) {
-						failed.push(`${attachment.path} does not exist`)
-					}
-				} else if (attachment.stream) {
-					if (!attachment.stream.readable) {
-						failed.push('attachment stream is not readable')
-					}
-				} else if (!attachment.data) {
-					failed.push('attachment has no data associated with it')
-				}
-			})
-			return {
-				isValid: failed.length === 0,
-				validationError: failed.length > 0 ? failed.join(', ') : undefined,
-			}
-		}
-
-		return { isValid: true, validationError: undefined }
+		const validationError =
+			requiredAddressHeaderError(this.header) ??
+			attachmentValidationError(this.attachments)
+		return { isValid: validationError === undefined, validationError }
 	}
 
 	public valid(callback: (isValid: boolean, invalidReason?: string) => void) {
@@ -182,7 +141,7 @@ export class Message {
 	}
 
 	public stream() {
-		return new MessageStream(this)
+		return new MessageStream({ message: this })
 	}
 
 	public read(callback: (err: Error | null, buffer: string) => void) {
@@ -206,6 +165,11 @@ export class Message {
 	}
 }
 
+/** @internal Stream a delivery without rereading its message metadata. */
+export function streamPreparedMessage(prepared: PreparedMimeMessage) {
+	return new MessageStream({ prepared })
+}
+
 class MessageStream extends Stream {
 	readable = true
 	paused = false
@@ -214,7 +178,7 @@ class MessageStream extends Stream {
 	private activeAttachment?: AttachmentReader
 	private settling = false
 
-	constructor(message: Message) {
+	constructor(input: { message: Message } | { prepared: PreparedMimeMessage }) {
 		super()
 
 		const output = (data: string) => {
@@ -361,7 +325,10 @@ class MessageStream extends Stream {
 			if (!this.readable) return
 			let prepared: PreparedMimeMessage
 			try {
-				prepared = prepareMimeMessage(message)
+				prepared =
+					'prepared' in input
+						? input.prepared
+						: prepareMimeMessage(input.message)
 			} catch (error) {
 				this.fail(
 					error instanceof Error

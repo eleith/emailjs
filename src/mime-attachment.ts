@@ -73,10 +73,12 @@ function attachmentBody(
 			blockSize: MIME64CHUNK,
 		}
 	}
-	const data = attachment.data ?? ''
-	if (typeof data !== 'string' && !Buffer.isBuffer(data)) {
-		throw new Error('Invalid MIME attachment data')
+	const data: unknown = attachment.data ?? ''
+	if (Buffer.isBuffer(data)) {
+		// Unlike files and streams, inline bytes are part of the captured body.
+		return { kind: 'data', data: Buffer.from(data), encoded }
 	}
+	if (typeof data !== 'string') throw new Error('Invalid MIME attachment data')
 	return { kind: 'data', data, encoded }
 }
 
