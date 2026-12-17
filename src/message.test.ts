@@ -670,6 +670,66 @@ describe('Message', () => {
 		expect(output).not.toContain('Bcc:')
 	})
 
+	it('validates constructor field names before case folding', async () => {
+		const message = new Message({ 'X-K': 'note' })
+		await expect(message.readAsync()).rejects.toThrow(
+			'Invalid MIME header name'
+		)
+	})
+
+	it('rejects a malformed header added after construction', async () => {
+		const message = new Message({})
+		message.header['X-Note\n'] = 'note'
+		await expect(message.readAsync()).rejects.toThrow(
+			'Invalid MIME header name'
+		)
+	})
+
+	it('rejects a malformed inherited header on a related attachment', async () => {
+		const message = new Message({
+			attachment: {
+				data: 'html',
+				alternative: true,
+				related: [
+					{
+						data: 'note',
+						headers: Object.setPrototypeOf({}, { 'X:Note': 'note' }),
+					},
+				],
+			},
+		})
+		await expect(message.readAsync()).rejects.toThrow(
+			'Invalid MIME header name'
+		)
+	})
+
+	it('sanitizes the case-insensitive Content-Type option on the text part', async () => {
+		const contentType = 'text/markdown;\r\n charset=utf-8'
+		const message = new Message({ 'CONTENT-TYPE': contentType, text: 'body' })
+		message.attach({ data: 'note', type: 'text/plain' })
+		const output = await message.readAsync()
+		const [outerHeaders, firstPartHeaders] = output.split('\r\n\r\n', 2)
+		expect(outerHeaders).toContain('Content-Type: multipart/mixed;')
+		expect(firstPartHeaders).toContain(
+			'Content-Type: text/markdown; charset=utf-8'
+		)
+		expect(output).not.toContain(contentType)
+	})
+
+	it('sanitizes the assembled attachment Content-Type', async () => {
+		const message = new Message({
+			attachment: {
+				data: 'note',
+				type: 'text/\rplain',
+				charset: 'ut\nf-8',
+				method: 'PUB\r\nLISH',
+			},
+		})
+		expect(await message.readAsync()).toContain(
+			'Content-Type: text/plain; charset=utf-8; method=PUBLISH\r\n'
+		)
+	})
+
 	it('keeps legal special names as data and lets own fields override defaults', async () => {
 		const options = Object.setPrototypeOf(
 			{ ['__proto__']: 'message field', 'x-review': 'own' },

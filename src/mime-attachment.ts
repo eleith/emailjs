@@ -1,7 +1,7 @@
 import type { PathLike } from 'node:fs'
 import type { AttachmentSource } from './attachment-source.js'
 import type { MessageAttachment } from './message.js'
-import { serializeHeader } from './mime-header.js'
+import { assertValidHeaderName, serializeHeader } from './mime-header.js'
 import { mimeWordEncode } from './mime.js'
 
 export const MIMECHUNK = 76
@@ -89,6 +89,7 @@ export function prepareMimeAttachment(
 	])
 	if (overrides) {
 		for (const name in overrides) {
+			assertValidHeaderName(name)
 			const value = overrides[name]
 			if (value != null) headers.set(name.toLowerCase(), value)
 		}

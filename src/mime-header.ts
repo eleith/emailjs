@@ -1,12 +1,21 @@
 const CRLF = '\r\n'
 const MAX_ENCODED_HEADER_LINE_LENGTH = 76
 
+export function isValidHeaderName(name: string): boolean {
+	// RFC 5322 ftext: printable ASCII except space and colon.
+	return name.length > 0 && !/[^!-9;-~]/.test(name)
+}
+
+export function assertValidHeaderName(name: string): void {
+	if (!isValidHeaderName(name)) throw new Error('Invalid MIME header name')
+}
+
 // Keep enumerable inherited defaults without letting them replace own fields
-// with different casing.
+// with different casing. Retain invalid spelling for the writer to reject.
 export function* headerNamesWithInheritedDefaults(headers: object) {
 	const own = new Set<string>()
 	for (const name in headers) {
-		const key = name.toLowerCase()
+		const key = isValidHeaderName(name) ? name.toLowerCase() : name
 		if (Object.hasOwn(headers, name)) own.add(key)
 		else if (own.has(key)) continue
 		yield name
@@ -14,6 +23,7 @@ export function* headerNamesWithInheritedDefaults(headers: object) {
 }
 
 export function formatHeaderName(name: string): string {
+	assertValidHeaderName(name)
 	return name
 		.toLowerCase()
 		.replace(/^(.)|-(.)/g, (match) => match.toUpperCase())
