@@ -3,7 +3,15 @@ import { Stream } from 'node:stream'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { SMTPClient } from './client.js'
 import { SMTPErrorStates } from './error.js'
-import { Message } from './message.js'
+import { Message, streamPreparedMessage } from './message.js'
+
+vi.mock('./message.js', async (importOriginal) => {
+	const module = await importOriginal<typeof import('./message.js')>()
+	return {
+		...module,
+		streamPreparedMessage: vi.fn(module.streamPreparedMessage),
+	}
+})
 
 const ehlo = 'ehlo client.test\r\n'
 const mail = [ehlo, 'mail FROM:<original@example.test>\r\n']
@@ -26,10 +34,7 @@ function delivery(name: string) {
 		to: 'recipient@example.test',
 		text: 'body',
 	})
-	const stream = new Stream()
-	vi.spyOn(message, 'stream').mockReturnValue(
-		stream as ReturnType<Message['stream']>
-	)
+	const stream: Stream = Object.assign(new Stream(), { cancel() {} })
 	return { message, stream, done: vi.fn() }
 }
 
@@ -59,12 +64,20 @@ function startMail(closeOn?: string) {
 			}
 		},
 	})
+	const first = delivery('original')
+	const next = delivery('next')
+	const render = vi.mocked(streamPreparedMessage)
+	render.mockImplementation((mime) => {
+		const delivery = mime.headers.includes('From: original@example.test\r\n')
+			? first
+			: next
+		return delivery.stream as ReturnType<Message['stream']>
+	})
 	onTestFinished(() => {
 		client.close()
 		dial.mockRestore()
+		render.mockReset()
 	})
-	const first = delivery('original')
-	const next = delivery('next')
 	client.send(first.message, first.done)
 	client.send(next.message, next.done)
 	expect(peers).toHaveLength(1)
