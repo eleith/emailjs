@@ -109,6 +109,42 @@ it('reports the read error after closing the file, even if close also fails', as
 	expect(fs.close).toHaveBeenCalledTimes(1)
 })
 
+it('preserves lossless Base64 bytes with a mixed-case file override', async () => {
+	const bytes = Buffer.from([0x63, 0xe9, 0x0a, 0x80])
+	fs.read
+		.mockImplementationOnce(async (buffer) => ({
+			bytesRead: bytes.copy(buffer),
+		}))
+		.mockResolvedValueOnce({ bytesRead: 0 })
+	const message = new Message({
+		attachment: {
+			path: 'attachment.txt',
+			type: 'application/octet-stream',
+			headers: { 'Content-Transfer-Encoding': '8BIT' },
+		},
+	})
+	const output = await message.readAsync()
+	expect(output).toContain('Content-Transfer-Encoding: base64\r\n')
+	const mail = await simpleParser(output)
+	expect(mail.attachments[0].content).toEqual(bytes)
+})
+
+it('rejects unsupported file encodings without opening the file', async () => {
+	const message = new Message({
+		attachment: {
+			path: 'attachment.txt',
+			headers: Object.defineProperty({}, 'content-transfer-encoding', {
+				enumerable: true,
+				value: 'quoted-printable',
+			}),
+		},
+	})
+	await expect(message.readAsync()).rejects.toThrow(
+		'Unsupported file attachment transfer encoding'
+	)
+	expect(fs.open).not.toHaveBeenCalled()
+})
+
 it('keeps reading after a short read and encodes the complete file', async () => {
 	fs.read
 		.mockImplementationOnce(async (buffer) => ({

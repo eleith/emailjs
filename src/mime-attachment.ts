@@ -1,7 +1,12 @@
 import type { PathLike } from 'node:fs'
 import type { AttachmentSource } from './attachment-source.js'
 import type { MessageAttachment } from './message.js'
-import { assertValidHeaderName, serializeHeader } from './mime-header.js'
+import {
+	assertValidHeaderName,
+	headerNamesWithInheritedDefaults,
+	sanitizeHeaderValue,
+	serializeHeader,
+} from './mime-header.js'
 import { mimeWordEncode } from './mime.js'
 
 export const MIMECHUNK = 76
@@ -26,11 +31,12 @@ type AttachmentBody = DataAttachmentBody | SourceAttachmentBody
 
 export type PreparedMimeAttachment = { headers: string } & AttachmentBody
 
-function fileEncoding(
-	transferEncoding: BufferEncoding | '7bit' | '8bit'
-): BufferEncoding {
+function fileEncoding(transferEncoding: string): BufferEncoding {
 	if (transferEncoding === '7bit') return 'ascii'
 	if (transferEncoding === '8bit') return 'binary'
+	if (!Buffer.isEncoding(transferEncoding)) {
+		throw new Error('Unsupported file attachment transfer encoding')
+	}
 	return transferEncoding
 }
 
@@ -43,7 +49,7 @@ function snapshotPath(path: PathLike): PathLike {
 function attachmentBody(
 	attachment: MessageAttachment,
 	path: PathLike | undefined,
-	transferEncoding: BufferEncoding | '7bit' | '8bit'
+	transferEncoding: string
 ): AttachmentBody {
 	if (path) {
 		const chunkSize = MIME64CHUNK * 16
@@ -56,6 +62,9 @@ function attachmentBody(
 	}
 	const stream = attachment.stream
 	const encoded = !stream && !!attachment.encoded
+	if (!encoded && transferEncoding !== 'base64') {
+		throw new Error('Stream and unencoded data attachments require Base64')
+	}
 	if (stream) {
 		return {
 			kind: 'source',
@@ -88,16 +97,22 @@ export function prepareMimeAttachment(
 		['content-disposition', disposition],
 	])
 	if (overrides) {
-		for (const name in overrides) {
+		for (const name of headerNamesWithInheritedDefaults(overrides)) {
 			assertValidHeaderName(name)
+			const fieldName = name.toLowerCase()
+			if (path && fieldName === TRANSFER_ENCODING) continue
 			const value = overrides[name]
-			if (value != null) headers.set(name.toLowerCase(), value)
+			if (value != null) headers.set(fieldName, value)
 		}
 	}
+	// Files only used the exact lowercase key to select an encoder. Keep that
+	// selection and use it for the label too, without widening legacy raw modes.
 	const transferEncoding = path
 		? overrides?.[TRANSFER_ENCODING] || 'base64'
-		: 'base64'
+		: sanitizeHeaderValue(headers.get(TRANSFER_ENCODING)).trim().toLowerCase()
+	if (!transferEncoding) throw new Error('Empty attachment transfer encoding')
 	const body = attachmentBody(attachment, path, transferEncoding)
+	headers.set(TRANSFER_ENCODING, transferEncoding)
 	const serializedHeaders = Array.from(headers, ([name, value]) =>
 		serializeHeader(name, value)
 	).join('')
