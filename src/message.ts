@@ -8,23 +8,31 @@ import {
 	type AttachmentReader,
 	type AttachmentSource,
 } from './attachment-source.js'
-import {
-	convertPersonToAddress,
-	convertRecipientsToAddress,
-} from './address.js'
 import { getRFC2822Date } from './date.js'
-import { mimeWordEncode } from './mime.js'
+import { readMessageOptions } from './message-options.js'
+import { MIMECHUNK } from './mime-attachment.js'
 import {
-	foldSubject,
-	formatHeaderName,
-	sanitizeHeaderValue,
-} from './mime-header.js'
+	prepareMimeMessage,
+	type MimePart,
+	type Multipart,
+	type PreparedMimeMessage,
+} from './mime-message.js'
+
+export { MIMECHUNK, MIME64CHUNK } from './mime-attachment.js'
 
 const CRLF = '\r\n'
+const BOUNDARY_CHARACTERS =
+	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'()+_,-./:=?"
 
-export const MIMECHUNK = 76
-
-export const MIME64CHUNK = MIMECHUNK * 6
+function generateBoundary(): string {
+	let boundary = ''
+	for (let i = 0; i < 69; i++) {
+		boundary += BOUNDARY_CHARACTERS.charAt(
+			Math.floor(Math.random() * BOUNDARY_CHARACTERS.length)
+		)
+	}
+	return boundary
+}
 
 export const BUFFERSIZE = MIMECHUNK * 24 * 7
 
@@ -83,18 +91,6 @@ export interface MessageHeaders {
 
 let counter = 0
 
-function generateBoundary() {
-	let text = ''
-	const possible =
-		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'()+_,-./:=?"
-
-	for (let i = 0; i < 69; i++) {
-		text += possible.charAt(Math.floor(Math.random() * possible.length))
-	}
-
-	return text
-}
-
 export class Message {
 	public readonly attachments: MessageAttachment[] = []
 	public readonly header: Partial<MessageHeaders> = {
@@ -108,44 +104,11 @@ export class Message {
 	public alternative: MessageAttachment | null = null
 
 	constructor(headers: Partial<MessageHeaders>) {
-		for (const header in headers) {
-			const isRecipientHeader = /^(to|cc|bcc)$/i.test(header)
-
-			// allow user to override default content-type to override charset or send a single non-text message
-			if (/^content-type$/i.test(header)) {
-				this.content = headers[header] as string
-			} else if (header === 'text') {
-				this.text = headers[header] as string
-			} else if (
-				header === 'attachment' &&
-				typeof headers[header] === 'object'
-			) {
-				const attachment = headers[header]
-				if (Array.isArray(attachment)) {
-					for (let i = 0; i < attachment.length; i++) {
-						this.attach(attachment[i])
-					}
-				} else if (attachment != null) {
-					this.attach(attachment as MessageAttachment)
-				}
-			} else if (header === 'subject') {
-				this.header.subject = mimeWordEncode(headers.subject as string)
-			} else if (isRecipientHeader) {
-				this.header[header.toLowerCase()] = convertRecipientsToAddress(
-					headers[header] as string | string[]
-				)
-			} else if (/^(cc|bcc|to|from)/i.test(header)) {
-				this.header[header.toLowerCase()] = convertPersonToAddress(
-					headers[header] as string | string[]
-				)
-			} else {
-				// allow any headers the user wants to set??
-				this.header[header.toLowerCase()] =
-					typeof headers[header] === 'string'
-						? sanitizeHeaderValue(headers[header] as string)
-						: headers[header]
-			}
-		}
+		const options = readMessageOptions(headers)
+		this.header = { ...this.header, ...options.fields }
+		this.content = options.content ?? this.content
+		this.text = options.text
+		for (const attachment of options.attachments) this.attach(attachment)
 	}
 
 	public attach(options: MessageAttachment) {
@@ -251,7 +214,7 @@ class MessageStream extends Stream {
 	private activeAttachment?: AttachmentReader
 	private settling = false
 
-	constructor(private message: Message) {
+	constructor(message: Message) {
 		super()
 
 		const output = (data: string) => {
@@ -304,43 +267,9 @@ class MessageStream extends Stream {
 			}
 		}
 
-		const outputAttachmentHeaders = (attachment: MessageAttachment) => {
-			let data: string[] = []
-			const headers: Partial<MessageHeaders> = {
-				'content-type':
-					attachment.type +
-					(attachment.charset ? `; charset=${attachment.charset}` : '') +
-					(attachment.method ? `; method=${attachment.method}` : ''),
-				'content-transfer-encoding': 'base64',
-				'content-disposition': attachment.inline
-					? 'inline'
-					: `attachment; filename="${mimeWordEncode(
-							attachment.name as string
-						)}"`,
-			}
-
-			// allow sender to override default headers
-			if (attachment.headers != null) {
-				for (const header in attachment.headers) {
-					headers[header.toLowerCase()] = attachment.headers[header]
-				}
-			}
-
-			for (const header in headers) {
-				data = data.concat([
-					formatHeaderName(header),
-					': ',
-					sanitizeHeaderValue(headers[header] as string),
-					CRLF,
-				])
-			}
-
-			output(data.concat([CRLF]).join(''))
-		}
-
-		const outputAttachmentLines = (data: string) => {
+		const outputAttachmentLines = (data: string | Buffer) => {
 			for (let i = 0; this.readable && i < data.length; i += MIMECHUNK) {
-				output(data.slice(i, i + MIMECHUNK) + CRLF)
+				output(`${data.slice(i, i + MIMECHUNK)}${CRLF}`)
 			}
 		}
 
@@ -372,176 +301,56 @@ class MessageStream extends Stream {
 			reader.start(this.paused)
 		}
 
-		const outputAttachment = (
-			attachment: MessageAttachment,
-			next: () => void
-		) => {
-			outputAttachmentHeaders(attachment)
-			if (!this.readable) return
-
-			if (attachment.path) {
-				const chunkSize = MIME64CHUNK * 16
-				const inputEncoding =
-					attachment.headers?.['content-transfer-encoding'] || 'base64'
-				const encoding =
-					inputEncoding === '7bit'
-						? 'ascii'
-						: inputEncoding === '8bit'
-							? 'binary'
-							: inputEncoding
-				renderAttachment(
-					{ path: attachment.path, chunkSize },
-					encoding,
-					chunkSize,
-					next
-				)
-			} else if (attachment.stream) {
-				renderAttachment(
-					{ stream: attachment.stream },
-					'base64',
-					MIME64CHUNK,
-					next
-				)
-			} else {
-				outputAttachmentLines(
-					attachment.encoded
-						? (attachment.data ?? '')
-						: Buffer.from(attachment.data ?? '').toString('base64')
-				)
-				if (this.readable) next()
-			}
-		}
-
-		const outputMessage = (
-			boundary: string,
-			list: MessageAttachment[],
-			index: number,
-			callback: () => void
-		) => {
-			if (index < list.length) {
-				output(`--${boundary}${CRLF}`)
-				if (list[index].related) {
-					outputRelated(list[index], () =>
-						outputMessage(boundary, list, index + 1, callback)
-					)
-				} else {
-					outputAttachment(list[index], () =>
-						outputMessage(boundary, list, index + 1, callback)
-					)
-				}
-			} else {
-				output(`${CRLF}--${boundary}--${CRLF}${CRLF}`)
-				callback()
-			}
-		}
-
-		const outputMixed = () => {
+		const outputMultipart = (part: Multipart, next: () => void) => {
+			// A prepared subtree can be used more than once; each occurrence
+			// gets its own boundary and matching delimiters.
 			const boundary = generateBoundary()
-			output(
-				`Content-Type: multipart/mixed; boundary="${boundary}"${CRLF}${CRLF}--${boundary}${CRLF}`
-			)
-
-			if (this.message.alternative == null) {
-				outputText(this.message)
-				outputMessage(boundary, this.message.attachments, 0, this.finish)
-			} else {
-				outputAlternative(
-					// typescript bug; should narrow to { alternative: MessageAttachment }
-					this.message as Parameters<typeof outputAlternative>[0],
-					() =>
-						outputMessage(boundary, this.message.attachments, 0, this.finish)
-				)
-			}
-		}
-
-		const outputText = (message: Message) => {
-			let data: string[] = []
-
-			data = data.concat([
-				'Content-Type:',
-				message.content,
-				CRLF,
-				'Content-Transfer-Encoding: 7bit',
-				CRLF,
-			])
-			data = data.concat(['Content-Disposition: inline', CRLF, CRLF])
-			data = data.concat([message.text || '', CRLF, CRLF])
-
-			output(data.join(''))
-		}
-
-		const outputRelated = (
-			message: MessageAttachment,
-			callback: () => void
-		) => {
-			const boundary = generateBoundary()
-			output(
-				`Content-Type: multipart/related; boundary="${boundary}"${CRLF}${CRLF}--${boundary}${CRLF}`
-			)
-			outputAttachment(message, () => {
-				outputMessage(boundary, message.related ?? [], 0, () => {
+			const outputChildren = (index: number) => {
+				if (!this.readable) return
+				if (index === part.parts.length) {
 					output(`${CRLF}--${boundary}--${CRLF}${CRLF}`)
-					callback()
-				})
-			})
-		}
+					if (this.readable) next()
+					return
+				}
+				output(`--${boundary}${CRLF}`)
+				outputPart(part.parts[index], () => outputChildren(index + 1))
+			}
 
-		const outputAlternative = (
-			message: Message & { alternative: MessageAttachment },
-			callback: () => void
-		) => {
-			const boundary = generateBoundary()
 			output(
-				`Content-Type: multipart/alternative; boundary="${boundary}"${CRLF}${CRLF}--${boundary}${CRLF}`
+				`Content-Type: multipart/${part.subtype}; boundary="${boundary}"${CRLF}${CRLF}`
 			)
-			outputText(message)
-			output(`--${boundary}${CRLF}`)
-
-			const finish = () => {
-				output([CRLF, '--', boundary, '--', CRLF, CRLF].join(''))
-				callback()
-			}
-
-			if (message.alternative.related) {
-				outputRelated(message.alternative, finish)
-			} else {
-				outputAttachment(message.alternative, finish)
-			}
+			outputChildren(0)
 		}
 
-		const outputHeaderData = () => {
-			if (this.message.attachments.length || this.message.alternative) {
-				output(`MIME-Version: 1.0${CRLF}`)
-				outputMixed()
-			} else {
-				outputText(this.message)
-				this.finish()
+		const outputPart = (part: MimePart, next: () => void) => {
+			if (!this.readable) return
+			if (part.kind === 'text') {
+				output(part.headers + CRLF + part.text + CRLF + CRLF)
+				if (this.readable) next()
+				return
 			}
-		}
 
-		const outputHeader = () => {
-			const data: string[] = []
+			if (part.kind === 'multipart') {
+				outputMultipart(part, next)
+				return
+			}
 
-			for (const header in this.message.header) {
-				// do not output BCC in the headers (regex) nor custom Object.prototype functions...
-				if (
-					!/bcc/i.test(header) &&
-					Object.prototype.hasOwnProperty.call(this.message.header, header)
-				) {
-					const value = sanitizeHeaderValue(
-						this.message.header[header] as string
-					)
-					data.push(formatHeaderName(header), ': ')
-					if (header.toLowerCase() === 'subject') {
-						data.push(foldSubject(value), CRLF)
-					} else {
-						data.push(value, CRLF)
+			output(part.headers + CRLF)
+			if (!this.readable) return
+			switch (part.kind) {
+				case 'source':
+					renderAttachment(part.source, part.encoding, part.blockSize, next)
+					break
+				case 'data': {
+					let data = part.data
+					if (!part.encoded) {
+						const bytes = typeof data === 'string' ? Buffer.from(data) : data
+						data = bytes.toString('base64')
 					}
+					outputAttachmentLines(data)
+					if (this.readable) next()
 				}
 			}
-
-			output(data.join(''))
-			outputHeaderData()
 		}
 
 		this.once('destroy', (err?: Error) => {
@@ -549,7 +358,20 @@ class MessageStream extends Stream {
 			else this.finish()
 		})
 		process.nextTick(() => {
-			if (this.readable) outputHeader()
+			if (!this.readable) return
+			let prepared: PreparedMimeMessage
+			try {
+				prepared = prepareMimeMessage(message)
+			} catch (error) {
+				this.fail(
+					error instanceof Error
+						? error
+						: new Error('Could not prepare MIME message', { cause: error })
+				)
+				return
+			}
+			output(prepared.headers)
+			outputPart(prepared.part, this.finish)
 		})
 	}
 

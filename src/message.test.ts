@@ -1,8 +1,9 @@
+import { once } from 'node:events'
 import { setImmediate } from 'node:timers/promises'
 import { describe, it, expect, vi } from 'vitest'
 import { PassThrough, Readable } from 'stream'
 import { simpleParser } from 'mailparser'
-import { Message } from './message.js'
+import { BUFFERSIZE, Message } from './message.js'
 
 describe('Message', () => {
 	it('message validation fails without `from` header', () => {
@@ -179,6 +180,60 @@ describe('Message', () => {
 		stream.destroy()
 	})
 
+	it('uses prepared metadata for later MIME parts', async () => {
+		const stream = new PassThrough()
+		const headers = { 'X-Note': 'original' }
+		const message = new Message({
+			text: 'body',
+			attachment: [{ stream }, { data: 'later part', headers }],
+		})
+		const started = once(stream, 'resume')
+		const output = message.readAsync()
+		await started
+
+		headers['X-Note'] = 'changed'
+		stream.end('first part')
+		const raw = await output
+		expect(raw).toContain('X-Note: original\r\n')
+		expect(raw).not.toContain('X-Note: changed')
+	})
+
+	it('emits nothing and starts no attachment when preparation fails', async () => {
+		const read = vi.fn(function (this: Readable) {
+			this.push(null)
+		})
+		const source = new Readable({ read })
+		const subscribed = vi.fn()
+		source.on('newListener', (event) => {
+			if (event === 'data') subscribed()
+		})
+		const invalidHeaders = Object.defineProperty({}, 'X-Note', {
+			enumerable: true,
+			value: 42,
+		})
+		const producer = new Message({
+			// This would flush output if rendering began before preparation finished.
+			text: 'x'.repeat(BUFFERSIZE * 2),
+			attachment: [
+				{ stream: source },
+				{ data: 'note', headers: invalidHeaders },
+			],
+		}).stream()
+		const data = vi.fn()
+		const end = vi.fn()
+		const error = vi.fn()
+		producer.on('data', data).on('end', end).on('error', error)
+		await setImmediate()
+
+		expect(error).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ message: 'Invalid MIME header value' })
+		)
+		expect(data).not.toHaveBeenCalled()
+		expect(end).not.toHaveBeenCalled()
+		expect(subscribed).not.toHaveBeenCalled()
+		expect(read).not.toHaveBeenCalled()
+	})
+
 	it('reads large message body correctly', async () => {
 		const largeText = 'a'.repeat(1024 * 100) // 100KB
 		const msg = new Message({
@@ -190,7 +245,7 @@ describe('Message', () => {
 		expect(output).toContain(largeText)
 	})
 
-	it('generates correct structure for related items inside alternative', async () => {
+	it('closes nested boundaries in order and preserves both attachments', async () => {
 		const msg = new Message({
 			from: 'me',
 			to: 'you',
@@ -203,16 +258,68 @@ describe('Message', () => {
 						{
 							data: 'image data',
 							type: 'image/png',
+							inline: true,
 							headers: { 'Content-ID': '<1>' },
 						},
 					],
 				},
+				{ data: 'regular data', type: 'text/plain', name: 'regular.txt' },
 			],
 		})
 		const output = await msg.readAsync()
-		expect(output).toContain('multipart/alternative')
-		expect(output).toContain('multipart/related')
-		expect(output).toContain('Content-Id: <1>')
+		const boundaries = Array.from(
+			output.matchAll(
+				/^Content-Type: multipart\/(\w+); boundary="([^"]+)"\r$/gm
+			)
+		)
+		expect(boundaries.map((match) => match[1])).toEqual([
+			'mixed',
+			'alternative',
+			'related',
+		])
+		const closing = Array.from(
+			output.matchAll(/^--([^\r\n]+)--\r$/gm),
+			(match) => match[1]
+		)
+		expect(closing).toEqual(boundaries.map((match) => match[2]).reverse())
+		const [mixed, alternative] = boundaries
+		expect(output).toContain(
+			`--${alternative[2]}--\r\n\r\n--${mixed[2]}\r\nContent-Type: text/plain\r\n`
+		)
+		expect(output).toContain('Content-Id: <1>\r\n')
+
+		const mail = await simpleParser(output)
+		expect(mail.attachments).toHaveLength(2)
+		const [inline, regular] = mail.attachments
+		expect(inline.contentType).toBe('image/png')
+		expect(regular.filename).toBe('regular.txt')
+		expect([inline.content, regular.content]).toEqual([
+			Buffer.from('image data'),
+			Buffer.from('regular data'),
+		])
+	})
+
+	it('prepares a shared subtree once and renders distinct boundaries', async () => {
+		const inspectHeaders = vi.fn(() => ({}))
+		const shared = {
+			data: 'root',
+			related: [{ data: 'child' }],
+			get headers() {
+				return inspectHeaders()
+			},
+		}
+		const output = await new Message({
+			attachment: [shared, shared],
+		}).readAsync()
+		const boundaries = Array.from(
+			output.matchAll(
+				/^Content-Type: multipart\/related; boundary="([^"]+)"\r$/gm
+			),
+			(match) => match[1]
+		)
+		expect(inspectHeaders).toHaveBeenCalledTimes(1)
+		expect(boundaries).toHaveLength(2)
+		expect(new Set(boundaries).size).toBe(2)
 	})
 
 	it('excludes BCC from output headers', async () => {
@@ -561,6 +668,61 @@ describe('Message', () => {
 		const output = await msg.readAsync()
 		expect(output).toContain('X-Custom: value')
 		expect(output).not.toContain('Bcc:')
+	})
+
+	it('keeps legal special names as data and lets own fields override defaults', async () => {
+		const options = Object.setPrototypeOf(
+			{ ['__proto__']: 'message field', 'x-review': 'own' },
+			{ 'X-Review': 'inherited', 'X-Default': 'kept' }
+		)
+		const message = new Message(options).attach({
+			data: 'note',
+			headers: { ['__proto__']: 'attachment field' },
+		})
+		const output = await message.readAsync()
+		expect(Object.getPrototypeOf(message.header)).toBe(Object.prototype)
+		expect(output).toContain('__proto__: message field\r\n')
+		expect(output).toContain('__proto__: attachment field\r\n')
+		expect(output).toContain('X-Review: own\r\n')
+		expect(output).not.toContain('X-Review: inherited')
+		expect(output).toContain('X-Default: kept\r\n')
+	})
+
+	it('omits absent optional headers and renders typed address lists', async () => {
+		const message = new Message({ 'return-path': null, attachment: undefined })
+		message.header.to = ['one@example.test', 'two@example.test']
+		const output = await message.readAsync()
+		expect(output).toContain('To: one@example.test, two@example.test\r\n')
+		expect(output).not.toMatch(/^(Return-Path|Attachment):/m)
+	})
+
+	it('does not re-encode caller-encoded attachment data', async () => {
+		const message = new Message({
+			attachment: {
+				type: 'application/octet-stream',
+				name: 'note.txt',
+				data: 'hello=20world',
+				encoded: true,
+				headers: { 'Content-Transfer-Encoding': 'quoted-printable' },
+			},
+		})
+		const output = await message.readAsync()
+		expect(output).toContain('hello=20world\r\n')
+		const mail = await simpleParser(output)
+		// The legacy encoded-data renderer supplies a trailing CRLF.
+		expect(mail.attachments[0].content.toString()).toBe('hello world\r\n')
+	})
+
+	it('round-trips in-memory Buffer attachment bytes', async () => {
+		const bytes = Buffer.from([0, 0xe9, 0x0a, 0xff])
+		// Exercise JavaScript callers without widening the declared string type.
+		const attachment = Object.defineProperty(
+			{ type: 'application/octet-stream', name: 'note.bin' },
+			'data',
+			{ enumerable: true, value: bytes }
+		)
+		const output = await new Message({ attachment }).readAsync()
+		expect((await simpleParser(output)).attachments[0].content).toEqual(bytes)
 	})
 
 	it('strips CRLF from custom header values to prevent header injection', async () => {

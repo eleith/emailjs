@@ -35,6 +35,37 @@ function pending<T>() {
 	return { result, resolve }
 }
 
+it('does not open a file before all MIME metadata is prepared', async () => {
+	const error = new Error('Could not read attachment headers')
+	const message = attachmentMessage().attach({
+		data: 'later part',
+		get headers(): never {
+			throw error
+		},
+	})
+
+	await expect(message.readAsync()).rejects.toBe(error)
+	expect(fs.open).not.toHaveBeenCalled()
+})
+
+it('skips metadata preparation when cancelled before the first render tick', async () => {
+	const inspect = vi.fn()
+	const message = new Message({
+		attachment: {
+			path: 'attachment.txt',
+			get headers() {
+				inspect()
+				return {}
+			},
+		},
+	})
+
+	message.stream().cancel()
+	await setImmediate()
+	expect(inspect).not.toHaveBeenCalled()
+	expect(fs.open).not.toHaveBeenCalled()
+})
+
 it('closes a file that opens after the producer was cancelled, without reading it', async () => {
 	const opening = pending<typeof file>()
 	fs.open.mockReturnValueOnce(opening.result)
