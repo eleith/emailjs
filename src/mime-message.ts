@@ -7,7 +7,11 @@ import {
 	prepareMimeAttachment,
 	type PreparedMimeAttachment,
 } from './mime-attachment.js'
-import { serializeHeader, serializeSubject } from './mime-header.js'
+import {
+	assertValidHeaderName,
+	serializeHeader,
+	serializeSubject,
+} from './mime-header.js'
 
 const CRLF = '\r\n'
 const BCC_HEADER_FILTER = /bcc/i
@@ -64,6 +68,7 @@ function prepareAttachmentTree(
 function serializeMessageHeaders(headers: Partial<MessageHeaders>): string {
 	const fields: string[] = []
 	for (const name of Object.keys(headers)) {
+		assertValidHeaderName(name)
 		// Preserve the legacy filter, including custom names containing "bcc".
 		if (BCC_HEADER_FILTER.test(name)) continue
 		let value = headers[name]
@@ -100,7 +105,7 @@ export function prepareMimeMessage(
 	let part: MimePart = {
 		kind: 'text',
 		headers:
-			`Content-Type:${message.content}${CRLF}` +
+			serializeHeader('Content-Type', message.content) +
 			`Content-Transfer-Encoding: 7bit${CRLF}Content-Disposition: inline${CRLF}`,
 		text,
 	}

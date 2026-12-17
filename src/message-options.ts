@@ -5,6 +5,7 @@ import {
 import type { MessageAttachment, MessageHeaders } from './message.js'
 import {
 	headerNamesWithInheritedDefaults,
+	isValidHeaderName,
 	sanitizeHeaderValue,
 } from './mime-header.js'
 import { mimeWordEncode } from './mime.js'
@@ -37,6 +38,11 @@ export function readMessageOptions(input: Partial<MessageHeaders>) {
 
 	for (const originalName of headerNamesWithInheritedDefaults(input)) {
 		const value = input[originalName]
+		if (!isValidHeaderName(originalName)) {
+			// Keep the spelling so preparation can report it as a stream error.
+			fields.set(originalName, value)
+			continue
+		}
 		const fieldName = originalName.toLowerCase()
 		if (fieldName === 'content-type') {
 			if (value != null) content = value as string
