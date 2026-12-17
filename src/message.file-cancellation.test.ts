@@ -1,6 +1,8 @@
 import { setImmediate } from 'node:timers/promises'
 import { simpleParser } from 'mailparser'
 import { beforeEach, expect, it, vi } from 'vitest'
+import { SMTPClient } from './client.js'
+import { scriptedRelay } from './test/scripted-relay.js'
 import { Message } from './message.js'
 
 const fs = vi.hoisted(() => ({
@@ -34,6 +36,29 @@ function pending<T>() {
 	})
 	return { result, resolve }
 }
+
+it('does not open a queued file until the relay accepts DATA', async () => {
+	const path = 'test/attachments/smtp.txt'
+	fs.read.mockResolvedValue({ bytesRead: 0 })
+	const client = new SMTPClient({})
+	const peers = scriptedRelay(client)
+	const message = new Message({
+		from: 'sender@example.test',
+		to: 'recipient@example.test',
+		text: 'body',
+		attachment: { path },
+	})
+	const delivery = client.sendAsync(message)
+	const [relay] = peers
+	relay.greet()
+	relay.acceptEnvelope()
+	await setImmediate()
+	expect(fs.open).not.toHaveBeenCalled()
+
+	await relay.acceptData()
+	expect(fs.open).toHaveBeenCalledExactlyOnceWith(path, 'r')
+	await expect(delivery).resolves.toBe(message)
+})
 
 it('does not open a file before all MIME metadata is prepared', async () => {
 	const error = new Error('Could not read attachment headers')

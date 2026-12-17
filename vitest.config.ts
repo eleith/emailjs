@@ -12,7 +12,7 @@ export default defineConfig({
 			provider: 'v8',
 			reporter: ['text', 'json', 'html'],
 			include: ['src/**/*.ts'],
-			exclude: ['src/**/*.test.ts', 'src/index.ts'],
+			exclude: ['src/**/*.test.ts', 'src/test/**', 'src/index.ts'],
 			thresholds: {
 				functions: 80,
 				lines: 80,

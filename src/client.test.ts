@@ -1,47 +1,10 @@
 import { describe, it, expect, onTestFinished, vi } from 'vitest'
-import { Socket } from 'node:net'
 import { setImmediate } from 'node:timers/promises'
 import { Readable } from 'stream'
 import { SMTPClient } from './client.js'
 import { BUFFERSIZE, Message } from './message.js'
 import { SMTPErrorStates } from './error.js'
-
-// Script just the peer: the client still opens, greets and closes its own connection.
-function scriptedRelay(client: SMTPClient) {
-	function peer(socket: Socket) {
-		const write = vi.spyOn(socket, 'write').mockReturnValue(true)
-		const reply = (line: string) => socket.emit('data', `${line}\r\n`)
-		return {
-			write,
-			reply,
-			disconnect: () => socket.emit('end'),
-			greet(features = '250 hello') {
-				reply('220 ready')
-				reply(features)
-			},
-			async acceptMessage() {
-				reply('250 sender')
-				reply('250 recipient')
-				reply('354 continue')
-				await setImmediate() // Let the real message stream finish.
-				expect(write).toHaveBeenLastCalledWith('.\r\n')
-				reply('250 accepted')
-			},
-		}
-	}
-	const peers: ReturnType<typeof peer>[] = []
-	const dial = vi
-		.spyOn(Socket.prototype, 'connect')
-		.mockImplementation(function (this: Socket) {
-			peers.push(peer(this))
-			return this
-		})
-	onTestFinished(() => {
-		client.close()
-		dial.mockRestore()
-	})
-	return peers
-}
+import { scriptedRelay } from './test/scripted-relay.js'
 
 describe('SMTPClient', () => {
 	it('does not expose its managed connection, even as the logger receiver', () => {
@@ -55,23 +18,200 @@ describe('SMTPClient', () => {
 			expect(receiver).toBeUndefined()
 	})
 
-	it('passes a DATA transfer, not its connection, to the message hook', async () => {
-		class ForwardingClient extends SMTPClient {
-			protected override _sendmessage(
-				...[stack, transfer]: Parameters<SMTPClient['_sendmessage']>
-			) {
-				expect(transfer).toBeDefined()
-				expect(transfer).not.toHaveProperty('smtp')
-				super._sendmessage(stack, transfer)
-			}
-		}
-		const client = new ForwardingClient({})
+	it('uses its own delivery pipeline instead of standalone public methods', async () => {
+		const client = new SMTPClient({})
 		const peers = scriptedRelay(client)
-		const msg = new Message({ from: 'me', to: 'you', text: 'hi' })
-		const delivery = client.sendAsync(msg)
+		const message = new Message({
+			from: 'sender@example.test',
+			to: 'recipient@example.test',
+			text: 'body',
+		})
+		const validate = vi.spyOn(message, 'checkValidity')
+		const createStack = vi.spyOn(client, 'createMessageStack')
+		const createStream = vi.spyOn(message, 'stream')
+
+		const delivery = client.sendAsync(message)
 		peers[0].greet()
 		await peers[0].acceptMessage()
-		await expect(delivery).resolves.toBe(msg)
+		await expect(delivery).resolves.toBe(message)
+		expect(validate).not.toHaveBeenCalled()
+		expect(createStack).not.toHaveBeenCalled()
+		expect(createStream).not.toHaveBeenCalled()
+	})
+
+	it('captures a separate envelope and MIME view for each send of the same message', async () => {
+		const client = new SMTPClient({})
+		const peers = scriptedRelay(client)
+		const recipients = ['first@example.test']
+		const readRecipients = vi.fn(() => recipients)
+		const headers = { 'X-Snapshot': 'first attachment' }
+		const bytes = Buffer.from([0, 0xff])
+		// Exercise Buffer data as accepted from JavaScript callers.
+		const related = Object.defineProperty({ headers }, 'data', { value: bytes })
+		const message = new Message({
+			from: 'first-sender@example.test',
+			'return-path': 'bounces@example.test',
+			text: 'body',
+			attachment: { data: 'root', related: [related] },
+		})
+		Object.defineProperty(message.header, 'to', {
+			enumerable: true,
+			get: readRecipients,
+		})
+
+		const firstDone = vi.fn()
+		const secondDone = vi.fn()
+		const firstBody = bytes.toString('base64')
+		client.send(message, firstDone)
+		expect(readRecipients).toHaveBeenCalledTimes(1)
+		delete message.header['return-path']
+		message.header.from = 'second-sender@example.test'
+		recipients[0] = 'second@example.test'
+		headers['X-Snapshot'] = 'second attachment'
+		bytes[0] = 1
+		const secondBody = bytes.toString('base64')
+		client.send(message, secondDone)
+		expect(readRecipients).toHaveBeenCalledTimes(2)
+		const waiting = client.queue
+		expect(waiting[0].message).toBe(message)
+		expect(waiting[0]).not.toHaveProperty('callback')
+		Reflect.set(waiting[0].to[0], 'address', 'changed-in-view@example.test')
+		Reflect.set(waiting, 'length', 0)
+		expect(client.queue).toHaveLength(1)
+		message.header.from = 'changed-sender@example.test'
+		recipients[0] = 'changed@example.test'
+		headers['X-Snapshot'] = 'changed attachment'
+		bytes[0] = 2
+
+		const [relay] = peers
+		relay.greet()
+		expect(firstDone).not.toHaveBeenCalled()
+		const firstWrites = await relay.acceptMessage()
+		expect(firstDone).toHaveBeenCalledExactlyOnceWith(null, message)
+		expect(secondDone).not.toHaveBeenCalled()
+
+		const secondWrites = await relay.acceptMessage()
+		expect(firstDone).toHaveBeenCalledTimes(1)
+		expect(secondDone).toHaveBeenCalledExactlyOnceWith(null, message)
+
+		expect(readRecipients).toHaveBeenCalledTimes(2)
+		expect(firstWrites).toContain('mail FROM:<bounces@example.test>\r\n')
+		expect(firstWrites).toContain('RCPT TO:<first@example.test>\r\n')
+		expect(secondWrites).toContain('mail FROM:<second-sender@example.test>\r\n')
+		expect(secondWrites).toContain('RCPT TO:<second@example.test>\r\n')
+
+		const firstWire = firstWrites.join('')
+		const secondWire = secondWrites.join('')
+		expect(firstWire).toContain('From: first-sender@example.test\r\n')
+		expect(firstWire).toContain('To: first@example.test\r\n')
+		expect(firstWire).toContain('X-Snapshot: first attachment\r\n')
+		expect(firstWire).toContain(`\r\n\r\n${firstBody}\r\n`)
+		expect(secondWire).toContain('From: second-sender@example.test\r\n')
+		expect(secondWire).toContain('To: second@example.test\r\n')
+		expect(secondWire).toContain('X-Snapshot: second attachment\r\n')
+		expect(secondWire).toContain(`\r\n\r\n${secondBody}\r\n`)
+	})
+
+	it('captures header membership before invoking an address getter', async () => {
+		const client = new SMTPClient({})
+		const peers = scriptedRelay(client)
+		const message = new Message({ from: 'sender@example.test', text: 'body' })
+		Object.defineProperty(message.header, 'to', {
+			configurable: true,
+			enumerable: true,
+			get() {
+				delete message.header.to
+				message.header.cc = 'added@example.test'
+				return 'recipient@example.test'
+			},
+		})
+
+		const delivery = client.sendAsync(message)
+		const [relay] = peers
+		relay.greet()
+		const writes = await relay.acceptMessage()
+		await expect(delivery).resolves.toBe(message)
+		expect(writes).toContain('RCPT TO:<recipient@example.test>\r\n')
+		expect(writes).not.toContain('RCPT TO:<added@example.test>\r\n')
+		const mime = writes.join('')
+		expect(mime).toContain('To: recipient@example.test\r\n')
+		expect(mime).not.toContain('Cc: added@example.test\r\n')
+	})
+
+	it.each([true, false])(
+		'reads recipient list entries once (visible header: %s)',
+		async (enumerable) => {
+			const client = new SMTPClient({})
+			const peers = scriptedRelay(client)
+			const message = new Message({ from: 'sender@example.test', text: 'body' })
+			const recipients = ['unused@example.test']
+			const readEntry = vi
+				.fn<() => string>(() => {
+					throw new Error('address list entry was reread')
+				})
+				.mockReturnValueOnce('recipient@example.test')
+			Object.defineProperty(recipients, '0', { get: readEntry })
+			Object.defineProperty(message.header, 'to', {
+				enumerable,
+				value: recipients,
+			})
+
+			const delivery = client.sendAsync(message)
+			const [relay] = peers
+			relay.greet()
+			const writes = await relay.acceptMessage()
+			await expect(delivery).resolves.toBe(message)
+			expect(readEntry).toHaveBeenCalledTimes(1)
+			expect(writes).toContain('RCPT TO:<recipient@example.test>\r\n')
+			expect(writes.join('').includes('To: recipient@example.test\r\n')).toBe(
+				enumerable
+			)
+		}
+	)
+
+	it('rejects an empty envelope before preparing attachments', () => {
+		const client = new SMTPClient({})
+		const peers = scriptedRelay(client)
+		const inspectAttachment = vi.fn(() => {
+			throw new Error('attachment metadata should not be inspected')
+		})
+		const message = new Message({
+			from: 'sender@example.test',
+			attachment: {
+				data: 'note',
+				get headers() {
+					return inspectAttachment()
+				},
+			},
+		})
+		message.header.to = []
+
+		const done = vi.fn()
+		client.send(message, done)
+		expect(done).toHaveBeenCalledTimes(1)
+		const [error, returned] = done.mock.calls[0]
+		expect(error).toMatchObject({ message: 'No recipients found in message' })
+		expect(returned).toBe(message)
+		expect(inspectAttachment).not.toHaveBeenCalled()
+		expect(peers).toHaveLength(0)
+	})
+
+	it('rejects a visible address list with non-string entries', () => {
+		const client = new SMTPClient({})
+		const peers = scriptedRelay(client)
+		const message = new Message({ from: 'sender@example.test', text: 'body' })
+		Object.defineProperty(message.header, 'to', {
+			enumerable: true,
+			value: [42, 'recipient@example.test'],
+		})
+
+		const done = vi.fn()
+		client.send(message, done)
+		expect(done).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ message: 'Invalid MIME header value' }),
+			message
+		)
+		expect(peers).toHaveLength(0)
 	})
 
 	it('client deduplicates recipients', () => {
@@ -160,7 +300,6 @@ describe('SMTPClient', () => {
 				const msg = new Message({
 					from: 'sender@origin.test',
 					[field]: 'Private:;',
-					text: 'Local regression fixture',
 				})
 
 				await expect(client.sendAsync(msg)).rejects.toThrow(
@@ -362,13 +501,63 @@ describe('SMTPClient', () => {
 		)
 	})
 
-	it('client handles stream error during sending', async () => {
+	it('rejects invalid prepared MIME before connecting or starting attachments', () => {
+		const client = new SMTPClient({})
+		const peers = scriptedRelay(client)
+		const read = vi.fn()
+		const stream = new Readable({ read })
+		onTestFinished(() => {
+			stream.destroy()
+		})
+		const message = new Message({
+			from: 'sender@example.test',
+			to: 'recipient@example.test',
+			text: 'body',
+			attachment: [
+				{ stream },
+				{ data: 'note', headers: { 'X Note': 'invalid name' } },
+			],
+		})
+		const done = vi.fn()
+		client.send(message, done)
+
+		expect(done).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ message: 'Invalid MIME header name' }),
+			message
+		)
+		expect(client.queue).toEqual([])
+		expect(peers).toHaveLength(0)
+		expect(stream.readableFlowing).toBeNull()
+		expect(read).not.toHaveBeenCalled()
+	})
+
+	it('rejects an unreadable top-level source before connecting', () => {
+		const client = new SMTPClient({})
+		const peers = scriptedRelay(client)
+		const stream = Readable.from([])
+		stream.readable = false
+		const message = new Message({
+			from: 'sender@example.test',
+			to: 'recipient@example.test',
+			attachment: { stream },
+		})
+		const done = vi.fn()
+		client.send(message, done)
+		expect(done).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ message: 'attachment stream is not readable' }),
+			message
+		)
+		expect(peers).toHaveLength(0)
+	})
+
+	it('aborts a prepared delivery on source failure and sends the next queued message', async () => {
 		const client = new SMTPClient({ host: 'localhost' })
 		const peers = scriptedRelay(client)
 
+		const sourceError = new Error('stream kaboom')
 		const stream = new Readable({
 			read() {
-				this.emit('error', new Error('stream kaboom'))
+				this.emit('error', sourceError)
 			},
 		})
 
@@ -379,24 +568,38 @@ describe('SMTPClient', () => {
 			attachment: { stream, name: 'fail.txt' },
 		})
 
-		const delivery = client.sendAsync(msg)
+		const failed = expect(client.sendAsync(msg)).rejects.toBe(sourceError)
+		const next = new Message({
+			from: 'me@example.com',
+			to: 'next@example.com',
+			text: 'next',
+		})
+		const nextDelivery = client.sendAsync(next)
 		const [relay] = peers
 		relay.greet()
-		relay.reply('250 sender')
-		relay.reply('250 recipient')
+		relay.acceptEnvelope()
 		relay.reply('354 continue')
-		await expect(delivery).rejects.toThrow('stream kaboom')
+		await failed
+		const writes = relay.write.mock.calls.map(([data]) => data).join('')
+		expect(writes).not.toMatch(/(?:^|\r\n)\.\r\n/)
+
+		expect(peers).toHaveLength(2)
+		peers[1].greet()
+		const nextWrites = await peers[1].acceptMessage()
+		expect(nextWrites).toContain('RCPT TO:<next@example.com>\r\n')
+		await expect(nextDelivery).resolves.toBe(next)
 	})
 
 	it('stops consuming a caller-owned attachment when the relay disconnects', async () => {
 		const client = new SMTPClient({})
 		const peers = scriptedRelay(client)
-		const attachment = new Readable({
-			read() {
-				// Leave a read pending until the relay disconnects.
-			},
-		})
+		// Leave a read pending until the relay disconnects.
+		let startRead!: () => void
+		const reading = new Promise<void>((resolve) => (startRead = resolve))
+		const read = vi.fn(() => startRead())
+		const attachment = new Readable({ read })
 		const reportError = vi.fn()
+		const pickSource = vi.fn(() => attachment)
 		attachment.on('error', reportError)
 		onTestFinished(() => {
 			attachment.destroy()
@@ -406,17 +609,28 @@ describe('SMTPClient', () => {
 			to: 'recipient@example.test',
 			subject: 'Interrupted attachment',
 			text: 'body',
-			attachment: { stream: attachment, name: 'paused.txt' },
+			attachment: {
+				get stream() {
+					return pickSource()
+				},
+				name: 'paused.txt',
+			},
 		})
+		expect(pickSource).toHaveBeenCalledTimes(1)
 		const failed = expect(delivery).rejects.toMatchObject({
 			code: SMTPErrorStates.CONNECTIONCLOSED,
 		})
 		const [relay] = peers
 		relay.greet()
-		relay.reply('250 sender')
-		relay.reply('250 recipient')
-		relay.reply('354 continue')
+		relay.acceptEnvelope()
 		await setImmediate()
+		expect(read).not.toHaveBeenCalled()
+		expect(attachment.readableFlowing).toBeNull()
+		expect(attachment.listenerCount('data')).toBe(0)
+
+		relay.reply('354 continue')
+		await reading
+		expect(pickSource).toHaveBeenCalledTimes(1)
 		expect(attachment.readableFlowing).toBe(true)
 		expect(attachment.listenerCount('data')).toBe(1)
 
@@ -505,7 +719,7 @@ describe('SMTPClient', () => {
 		expect(peers).toHaveLength(2)
 	})
 
-	it('sendAsync rejects if _canMakeMessage fails', async () => {
+	it('sendAsync rejects options without the required message fields', async () => {
 		const client = new SMTPClient({ host: 'localhost' })
 
 		await expect(
