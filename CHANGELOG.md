@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Security
+
+- Reject missing mailboxes and SMTP framing characters in managed envelopes.
+
 ### Changed
 
 - Snapshot message metadata and inline attachment data before queueing delivery.

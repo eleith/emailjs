@@ -302,8 +302,8 @@ export class SMTPClient {
 
 	#sendMail(delivery: QueuedDelivery) {
 		const { stack } = delivery
-		const from = `<${stack.returnPath || stack.from}>`
-		const recipients = stack.to.map(({ address }) => `<${address}>`)
+		const from = stack.returnPath || stack.from
+		const recipients = stack.to.map(({ address }) => address)
 		const transfer = this.#smtp.captureDataTransfer()
 		this.#smtp.sendEnvelope(from, recipients, (err) => {
 			if (err) this.#finishDelivery(delivery, err)
