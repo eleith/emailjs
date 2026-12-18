@@ -140,12 +140,59 @@ it('does not start a managed envelope before the banner', () => {
 	const conn = new SMTPConnection()
 	const peer = dialScriptedPeer(conn)
 	const done = vi.fn()
-	conn.sendEnvelope('<a@example.test>', ['<b@example.test>'], done)
+	conn.sendEnvelope('a@example.test', ['b@example.test'], done)
 	expect(done).toHaveBeenCalledExactlyOnceWith(
 		expect.objectContaining({ code: SMTPErrorStates.NOCONNECTION })
 	)
 	expect(peer.write).not.toHaveBeenCalled()
 	conn.close(true)
+})
+
+it.each([
+	['missing', undefined],
+	['not a string', 123],
+	['empty', ''],
+	['with CR', 'a\r@example.test'],
+	['with LF', 'a\n@example.test'],
+	['with NUL', 'a\0@example.test'],
+])(
+	'rejects an envelope sender that is %s before writing MAIL',
+	async (_label, from) => {
+		const conn = new SMTPConnection()
+		const peer = connectScriptedPeer(conn)
+		const done = vi.fn()
+		conn.sendEnvelope(from as string | undefined, ['b@example.test'], done)
+		expect(done).not.toHaveBeenCalled()
+		await Promise.resolve()
+		expect(done).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				code: SMTPErrorStates.ERROR,
+				message: 'Invalid SMTP envelope sender',
+			})
+		)
+		expect(peer.write).not.toHaveBeenCalled()
+		expect(conn.state()).toBe(SMTPState.CONNECTED)
+	}
+)
+
+it('keeps the original RCPT paths after writing MAIL', () => {
+	const conn = new SMTPConnection()
+	const peer = connectScriptedPeer(conn)
+	const done = vi.fn()
+	const recipients = ['b@example.test', 'Postmaster']
+	conn.sendEnvelope('a@example.test', recipients, done)
+	recipients[0] = 'changed@example.test'
+	peer.reply('250', 'sender ok')
+	recipients.pop()
+	peer.reply('250', 'first recipient ok')
+	expect(peer.write.mock.calls).toEqual([
+		['mail FROM:<a@example.test>\r\n'],
+		['RCPT TO:<b@example.test>\r\n'],
+		['RCPT TO:<Postmaster>\r\n'],
+	])
+	expect(done).not.toHaveBeenCalled()
+	peer.reply('251', 'second recipient forwarded')
+	expect(done).toHaveBeenCalledExactlyOnceWith(null)
 })
 
 it.each(['250', '550'])(
@@ -167,7 +214,7 @@ it.each(['250', '550'])(
 		})
 		const original = connectScriptedPeer(conn)
 		const done = vi.fn()
-		conn.sendEnvelope('<a@example.test>', ['<b@example.test>'], done)
+		conn.sendEnvelope('a@example.test', ['b@example.test'], done)
 		expect(original.write).toHaveBeenCalledExactlyOnceWith(
 			'mail FROM:<a@example.test>\r\n'
 		)
@@ -191,8 +238,8 @@ it('keeps the RCPT rejection when closing during its cleanup RSET', async () => 
 	const original = connectScriptedPeer(conn)
 	const done = vi.fn()
 	conn.sendEnvelope(
-		'<a@example.test>',
-		['<b@example.test>', '<c@example.test>'],
+		'a@example.test',
+		['b@example.test', 'c@example.test'],
 		done
 	)
 	original.reply('250', 'sender ok')
@@ -481,7 +528,7 @@ it.each(['NOOP', 'envelope'])(
 		conn.attach(original.socket)
 		const done = vi.fn()
 		if (operation === 'NOOP') conn.command('noop', done)
-		else conn.sendEnvelope('<a@example.test>', ['<b@example.test>'], done)
+		else conn.sendEnvelope('a@example.test', ['b@example.test'], done)
 		original.reply('451', 'greylisted')
 		expect(done).not.toHaveBeenCalled()
 		conn.close(true)

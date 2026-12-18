@@ -214,6 +214,54 @@ describe('SMTPClient', () => {
 		expect(peers).toHaveLength(0)
 	})
 
+	it.each([
+		{ field: 'sender', from: 'Sender Name', to: 'first@example.test' },
+		{
+			field: 'recipient',
+			from: 'sender@example.test',
+			to: ['first@example.test', 'second\0@example.test'],
+		},
+	])(
+		'rejects an invalid envelope $field before writing MAIL',
+		async ({ field, from, to }) => {
+			const client = new SMTPClient({ domain: 'client.test' })
+			const peers = scriptedRelay(client)
+			const invalid = new Message({ from, to, text: 'body' })
+			const next = new Message({
+				from: 'next-sender@example.test',
+				to: 'next-recipient@example.test',
+				text: 'next body',
+			})
+			const rejected = vi.fn()
+			const delivered = vi.fn()
+			const reported = new Promise<void>((resolve) => {
+				client.send(invalid, (err, message) => {
+					rejected(err, message)
+					resolve()
+				})
+			})
+			client.send(next, delivered)
+
+			const [relay] = peers
+			relay.greet()
+			expect(rejected).not.toHaveBeenCalled()
+			expect(relay.write.mock.calls).toEqual([['ehlo client.test\r\n']])
+			await reported
+			expect(rejected).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ message: `Invalid SMTP envelope ${field}` }),
+				invalid
+			)
+			expect(peers).toHaveLength(1)
+			expect(relay.write.mock.calls).toEqual([
+				['ehlo client.test\r\n'],
+				['mail FROM:<next-sender@example.test>\r\n'],
+			])
+			const writes = await relay.acceptMessage()
+			expect(writes).toContain('RCPT TO:<next-recipient@example.test>\r\n')
+			expect(delivered).toHaveBeenCalledExactlyOnceWith(null, next)
+		}
+	)
+
 	it('client deduplicates recipients', () => {
 		const msg = {
 			from: 'zelda@gmail.com',
@@ -740,7 +788,11 @@ describe('SMTPClient', () => {
 			})
 			const client = new SMTPClient({})
 			const peers = scriptedRelay(client)
-			const message = new Message({ from: 'me', to: 'you', text: 'hi' })
+			const message = new Message({
+				from: 'me@example.test',
+				to: 'you@example.test',
+				text: 'hi',
+			})
 			const onSecond = vi.fn()
 			client.send(message, () => {
 				if (when === 'from a callback') client.send(message, onSecond)
@@ -767,7 +819,11 @@ describe('SMTPClient', () => {
 			onTestFinished(() => {
 				vi.useRealTimers()
 			})
-			const message = new Message({ from: 'me', to: 'you', text: 'hi' })
+			const message = new Message({
+				from: 'me@example.test',
+				to: 'you@example.test',
+				text: 'hi',
+			})
 			const onQueued = vi.fn()
 			const client = new SMTPClient({
 				logger(entry) {

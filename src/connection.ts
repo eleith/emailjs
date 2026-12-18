@@ -63,6 +63,20 @@ type SmtpRequestSender = (request: string, onReply: CommandCallback) => void
 const mailFrom = (path: string) => `mail FROM:${path}`
 const rcptTo = (path: string) => `RCPT TO:${path}`
 
+function formatEnvelopePath(mailbox: unknown): string | undefined {
+	if (typeof mailbox !== 'string' || !mailbox.trim()) return undefined
+	const hasSmtpFramingCharacters =
+		/[\r\n]/.test(mailbox) || mailbox.includes('\0')
+	if (hasSmtpFramingCharacters) return undefined
+	return `<${mailbox}>`
+}
+
+function rejectEnvelope(done: CommandCallback, message: string) {
+	const error = SMTPError.create(message, SMTPErrorStates.ERROR)
+	// Let the client advance its queue without recursively draining local failures.
+	queueMicrotask(() => done(error))
+}
+
 export type SMTPSocketOptions = Omit<
 	ConnectionOptions,
 	'port' | 'host' | 'path' | 'socket' | 'timeout' | 'secureContext'
@@ -694,10 +708,10 @@ export class SMTPConnection extends EventEmitter {
 		this.command(rcptTo(to), callback, [250, 251])
 	}
 
-	/** @internal Submit the whole envelope on the transport which starts MAIL. */
+	/** @internal Validate and frame bare mailboxes before writing MAIL. */
 	sendEnvelope(
-		from: string,
-		recipients: readonly string[],
+		senderMailbox: string | undefined,
+		recipientMailboxes: readonly (string | undefined)[],
 		done: CommandCallback
 	) {
 		const transport = this.transport
@@ -709,6 +723,20 @@ export class SMTPConnection extends EventEmitter {
 				)
 			)
 		}
+		const senderPath = formatEnvelopePath(senderMailbox)
+		if (!senderPath) return rejectEnvelope(done, 'Invalid SMTP envelope sender')
+
+		// Capture every RCPT argument before starting the transaction.
+		const recipientPaths: string[] = []
+		for (const mailbox of recipientMailboxes) {
+			const path = formatEnvelopePath(mailbox)
+			if (!path) return rejectEnvelope(done, 'Invalid SMTP envelope recipient')
+			recipientPaths.push(path)
+		}
+		if (recipientPaths.length === 0) {
+			return rejectEnvelope(done, 'No SMTP envelope recipients')
+		}
+
 		const sendOnTransport: SmtpRequestSender = (line, reply) => {
 			if (!transport.trySendRequest(line, reply)) {
 				reply(
@@ -719,7 +747,7 @@ export class SMTPConnection extends EventEmitter {
 				)
 			}
 		}
-		const paths = recipients.values()
+		const paths = recipientPaths.values()
 		const nextRecipient: CommandCallback = (err) => {
 			if (err) {
 				// RSET is cleanup on this socket, not the delivery result.
@@ -734,7 +762,7 @@ export class SMTPConnection extends EventEmitter {
 				sendOnTransport
 			)
 		}
-		this.runCommand(mailFrom(from), nextRecipient, 250, sendOnTransport)
+		this.runCommand(mailFrom(senderPath), nextRecipient, 250, sendOnTransport)
 	}
 
 	/** @internal Bind the client's delivery to this socket before issuing DATA. */
