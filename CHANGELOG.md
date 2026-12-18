@@ -14,10 +14,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ### Changed
 
 - Snapshot message metadata and inline attachment data before queueing delivery.
-
-### Breaking
-
-- Removed `SMTPClient` delivery hooks. `SMTPClient.queue` is now inspection-only.
+- Removed internal `SMTPClient` delivery hooks. `SMTPClient.queue` is now
+  inspection-only.
 
 ## [6.0.1] - 2026-12-16
 

@@ -103,7 +103,7 @@ async function sendRichEmail() {
 			{
 				data: htmlContent,
 				alternative: true, // This part is the HTML body
-				contentType: 'text/html',
+				type: 'text/html',
 			},
 			{
 				path: 'path/to/your/document.pdf', // Attach a file from disk
@@ -204,20 +204,32 @@ const headers = {
 
 ### `Message#attach(options)`
 
-Adds an attachment to the message. Can be called multiple times.
+Adds an attachment to the message. Choose one source per attachment: `path`
+for a file, `data` for a string, or `stream` for a readable stream.
 
 ```javascript
 message.attach({
-	path: 'path/to/file.zip', // 📁 Path to a file on disk
-	data: 'Binary content as string or buffer', // 📄 Raw data
-	stream: fs.createReadStream('file.jpg'), // 🌊 A readable stream
-	type: 'application/zip', // MIME type
-	name: 'custom-name.zip', // Filename perceived by recipient
-	alternative: true, // attach inline as an alternative (e.g., HTML body)
-	inline: true, // If true, attached inline (e.g., for <img src="cid:...">)
-	headers: { 'X-Custom-Header': 'value' }, // Custom attachment headers
+	path: 'path/to/file.zip',
+	type: 'application/zip',
+	name: 'file.zip',
+	headers: { 'X-Custom-Header': 'value' },
 })
 ```
+
+For binary data already in a Buffer, use a readable stream in TypeScript:
+
+```javascript
+import { Readable } from 'node:stream'
+
+message.attach({
+	stream: Readable.from([buffer]),
+	type: 'application/octet-stream',
+	name: 'data.bin',
+})
+```
+
+Use `inline: true` for an inline attachment or `alternative: true` for an
+alternative message body such as HTML.
 
 ### `Message#checkValidity()`
 
