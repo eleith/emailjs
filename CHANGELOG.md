@@ -5,17 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [6.1.0] - 2026-12-18
 
 ### Security
 
-- Reject missing mailboxes and SMTP framing characters in managed envelopes.
+- Reject invalid MIME field names and sanitize the text part's `Content-Type`.
+  Thanks to Indra Setiawan for reporting the issue.
+- Reject missing mailboxes and SMTP framing characters in managed envelopes
+  before `MAIL FROM`.
 
 ### Changed
 
-- Snapshot message metadata and inline attachment data before queueing delivery.
+- Snapshot envelope and MIME metadata, including inline attachment data, before
+  queueing delivery. Files and streams are still read only after DATA receives
+  `354`.
 - Removed internal `SMTPClient` delivery hooks. `SMTPClient.queue` is now
   inspection-only.
+
+### Fixed
+
+- Keep attachment transfer-encoding labels consistent with their body encoders.
 
 ## [6.0.1] - 2026-12-16
 
