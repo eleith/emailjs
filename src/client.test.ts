@@ -39,6 +39,42 @@ describe('SMTPClient', () => {
 		expect(createStream).not.toHaveBeenCalled()
 	})
 
+	it.each([false, true])(
+		'preserves quoted local-parts in SMTP and MIME (return path: %s)',
+		async (useReturnPath) => {
+			const client = new SMTPClient({})
+			const peers = scriptedRelay(client)
+			const from = '"sales@east"@origin.test'
+			const recipient = useReturnPath
+				? 'orders@[IPv6:2001:db8::7]'
+				: String.raw`"orders@west \"priority\""@delivery.test`
+			const to = useReturnPath ? `Dispatch: ${recipient};` : recipient
+			const returnPath = '"bounces@east"@origin.test'
+			const message = new Message({
+				from,
+				to,
+				...(useReturnPath ? { 'return-path': returnPath } : {}),
+				text: 'body',
+			})
+
+			const delivery = client.sendAsync(message)
+			const [relay] = peers
+			relay.greet()
+			const writes = await relay.acceptMessage()
+			await expect(delivery).resolves.toBe(message)
+			expect(writes.slice(0, 2)).toEqual([
+				`mail FROM:<${useReturnPath ? returnPath : from}>\r\n`,
+				`RCPT TO:<${recipient}>\r\n`,
+			])
+			const mime = writes.join('')
+			expect(mime).toContain(`From: ${from}\r\n`)
+			const toHeader = useReturnPath
+				? `=?UTF-8?Q?Dispatch?=: ${recipient};`
+				: to
+			expect(mime).toContain(`To: ${toHeader}\r\n`)
+		}
+	)
+
 	it('captures a separate envelope and MIME view for each send of the same message', async () => {
 		const client = new SMTPClient({})
 		const peers = scriptedRelay(client)
@@ -221,8 +257,17 @@ describe('SMTPClient', () => {
 			from: 'sender@example.test',
 			to: ['first@example.test', 'second\0@example.test'],
 		},
+		...[
+			'(memo@annotation.test)',
+			'"memo@annotation.test"',
+			'first@example.test second@example.test',
+		].map((input) => ({
+			field: 'recipient',
+			from: 'sender@example.test',
+			to: ['valid@example.test', input],
+		})),
 	])(
-		'rejects an invalid envelope $field before writing MAIL',
+		'rejects an invalid envelope $field before writing MAIL ($to)',
 		async ({ field, from, to }) => {
 			const client = new SMTPClient({ domain: 'client.test' })
 			const peers = scriptedRelay(client)

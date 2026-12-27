@@ -1,5 +1,5 @@
 export interface AddressToken {
-	type: 'operator' | 'text'
+	type: 'operator' | 'text' | 'mailbox'
 	value: string
 }
 
@@ -27,6 +27,27 @@ function scanEscapedSpan(
 		}
 	}
 	return input.length
+}
+
+// Scan a bare mailbox in a header, not a validated SMTP path. Keep header
+// dot-atoms, quoted-pairs in literals, Unicode, and legacy DNS root dots.
+const ATOM = /(?:[\w!#$%&'*+/=?^`{|}~-]|[^\p{ASCII}\s])+/u.source
+const DOT_ATOM = `${ATOM}(?:\\.${ATOM})*`
+const QUOTED_LOCAL = /"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\[ -~]|\P{ASCII})*"/u
+	.source
+const DOMAIN_LITERAL = /\[(?:[!-Z^-~]|\\[ -~])*\]/.source
+const MAILBOX = new RegExp(
+	`(?:${DOT_ATOM}|${QUOTED_LOCAL})@(?:${DOT_ATOM}\\.?|${DOMAIN_LITERAL})`,
+	'uy'
+)
+
+function scanMailboxEnd(input: string, start: number) {
+	MAILBOX.lastIndex = start
+	if (!MAILBOX.test(input)) return
+
+	// Do not extract a mailbox prefix from a malformed word.
+	const end = MAILBOX.lastIndex
+	if (end === input.length || /[\s(,;]/.test(input[end])) return end
 }
 
 // Find the outermost comment closer iteratively, or input.length if unfinished.
@@ -79,6 +100,14 @@ function scanGroup(input: string, start: number) {
 		if (input[i] === ';') {
 			return i
 		}
+		if (i === start + 1 || /[\s,)]/.test(input[i - 1])) {
+			const mailboxEnd = scanMailboxEnd(input, i)
+			if (mailboxEnd !== undefined) {
+				i = mailboxEnd - 1
+				afterAt = false
+				continue
+			}
+		}
 		if (input[i] === '"') {
 			i = scanEscapedSpan(input, i, '"')
 		} else if (input[i] === '(') {
@@ -108,6 +137,7 @@ export function tokenizeAddress(address: string | string[] = '') {
 	const input = address.toString()
 	const tokens: AddressToken[] = []
 	let cursor = 0
+	let textStart = 0
 
 	// Trim and emit nonempty text tokens.
 	function addText(value: string) {
@@ -118,16 +148,20 @@ export function tokenizeAddress(address: string | string[] = '') {
 	}
 
 	while (cursor < input.length) {
-		const start = cursor
-		const character = input[cursor++]
-		if (!OPERATORS.has(character)) {
-			while (cursor < input.length && !OPERATORS.has(input[cursor])) {
-				cursor++
+		const start = cursor++
+		const character = input[start]
+		if (start === textStart || /\s/.test(input[start - 1])) {
+			const mailboxEnd = scanMailboxEnd(input, start)
+			if (mailboxEnd !== undefined) {
+				addText(input.slice(textStart, start))
+				tokens.push({ type: 'mailbox', value: input.slice(start, mailboxEnd) })
+				cursor = textStart = mailboxEnd
+				continue
 			}
-			addText(input.slice(start, cursor))
-			continue
 		}
+		if (!OPERATORS.has(character)) continue
 
+		addText(input.slice(textStart, start))
 		tokens.push({ type: 'operator', value: character })
 		let end: number
 		switch (character) {
@@ -144,6 +178,7 @@ export function tokenizeAddress(address: string | string[] = '') {
 				end = scanGroup(input, start)
 				break
 			default:
+				textStart = cursor
 				continue // Commas and standalone semicolons have no contents.
 		}
 
@@ -157,8 +192,9 @@ export function tokenizeAddress(address: string | string[] = '') {
 		if (end < input.length) {
 			tokens.push({ type: 'operator', value: input[end] })
 		}
-		cursor = end + 1
+		cursor = textStart = end + 1
 	}
 
+	addText(input.slice(textStart))
 	return tokens
 }

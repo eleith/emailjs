@@ -28,9 +28,9 @@ describe('tokenizeAddress', () => {
 
 	it('joins address arrays with comma tokens', () => {
 		expect(tokenizeAddress([destination, backup])).toEqual([
-			text(destination),
+			{ type: 'mailbox', value: destination },
 			operator(','),
-			text(backup),
+			{ type: 'mailbox', value: backup },
 		])
 	})
 
@@ -186,7 +186,7 @@ describe('tokenizeAddress', () => {
 	it('retains trailing backslashes in unfinished names and comments', () => {
 		expect(tokenizeAddress('"Desk\\')).toEqual([operator('"'), text('Desk\\')])
 		expect(tokenizeAddress(`${destination} (desk\\`)).toEqual([
-			text(destination),
+			{ type: 'mailbox', value: destination },
 			operator('('),
 			text('desk\\'),
 		])

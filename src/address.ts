@@ -48,127 +48,78 @@ export function convertRecipientsToAddress(person: string | string[]) {
 		.join(', ')
 }
 
-// Convert one mailbox or group token sequence into structured addresses.
-function convertAddressTokens(tokens: AddressToken[]) {
-	const addressObjects: AddressObject[] = []
+// Convert one mailbox or group token sequence into a structured address.
+function convertAddressTokens(tokens: AddressToken[]): AddressObject {
 	const groups: string[] = []
-	let addresses: string[] = []
-	let comments: string[] = []
-	let texts: string[] = []
-
-	let state = 'text'
+	const angles: string[] = []
+	const comments: string[] = []
+	const phrase: AddressToken[] = []
+	let context: 'phrase' | 'angle' | 'comment' | 'group' = 'phrase'
 	let isGroup = false
-	// Collect each text token according to its current address context.
-	function handleToken(token: AddressToken) {
+
+	for (const token of tokens) {
 		if (token.type === 'operator') {
 			switch (token.value) {
 				case '<':
-					state = 'address'
+					context = 'angle'
+					angles.push('')
 					break
 				case '(':
-					state = 'comment'
+					context = 'comment'
 					break
 				case ':':
-					state = 'group'
+					context = 'group'
 					isGroup = true
 					break
 				default:
-					state = 'text'
+					context = 'phrase'
 					break
 			}
-		} else if (token.value.length > 0) {
-			switch (state) {
-				case 'address':
-					addresses.push(token.value)
-					break
-				case 'comment':
-					comments.push(token.value)
-					break
-				case 'group':
-					groups.push(token.value)
-					break
-				default:
-					texts.push(token.value)
-					break
-			}
+			continue
+		}
+
+		switch (context) {
+			case 'angle':
+				angles[angles.length - 1] = token.value
+				break
+			case 'comment':
+				comments.push(token.value)
+				break
+			case 'group':
+				groups.push(token.value)
+				break
+			case 'phrase':
+				phrase.push(token)
+				break
 		}
 	}
 
-	// Filter out <addresses>, (comments) and regular text
-	for (const token of tokens) {
-		handleToken(token)
-	}
-
-	// If there is no text but a comment, replace the two
-	if (texts.length === 0 && comments.length > 0) {
-		texts = [...comments]
-		comments = []
-	}
-
-	// http://tools.ietf.org/html/rfc2822#appendix-A.1.3
+	const comment = comments.join(' ')
 	if (isGroup) {
-		addressObjects.push({
-			name: texts.length === 0 ? undefined : texts.join(' '),
+		return {
+			name: phrase.map(({ value }) => value).join(' ') || comment || undefined,
 			group: groups.length > 0 ? addressparser(groups.join(',')) : [],
-		})
-	} else {
-		// If no address was found, try to detect one from regular text
-		if (addresses.length === 0 && texts.length > 0) {
-			for (let i = texts.length - 1; i >= 0; i--) {
-				if (texts[i].match(/^[^@\s]+@[^@\s]+$/)) {
-					addresses = texts.splice(i, 1)
-					break
-				}
-			}
-
-			// still no address
-			if (addresses.length === 0) {
-				for (let i = texts.length - 1; i >= 0; i--) {
-					texts[i] = texts[i]
-						.replace(/\s*\b[^@\s]+@[^@\s]+\b\s*/, (address: string) => {
-							if (addresses.length === 0) {
-								addresses = [address.trim()]
-								return ' '
-							} else {
-								return address
-							}
-						})
-						.trim()
-
-					if (addresses.length > 0) {
-						break
-					}
-				}
-			}
 		}
-
-		// If there's still is no text but a comment exixts, replace the two
-		if (texts.length === 0 && comments.length > 0) {
-			texts = [...comments]
-			comments = []
-		}
-
-		// Keep only the first address occurence, push others to regular text
-		if (addresses.length > 1) {
-			texts = [...texts, ...addresses.splice(1)]
-		}
-
-		// Join values with spaces
-		let address = addresses.join(' ')
-		let name = texts.length === 0 ? address : texts.join(' ')
-
-		if (address === name) {
-			if (address.match(/@/)) {
-				name = ''
-			} else {
-				address = ''
-			}
-		}
-
-		addressObjects.push({ address, name })
 	}
 
-	return addressObjects
+	const explicit = angles.shift()
+	let address = explicit ?? ''
+	if (explicit === undefined) {
+		// A bare mailbox can have legacy display text, but do not guess among
+		// multiple candidates or look for addresses inside names and comments.
+		const candidates = phrase.filter(({ type }) => type === 'mailbox')
+		if (candidates.length === 1) {
+			address = candidates[0].value
+			phrase.splice(phrase.indexOf(candidates[0]), 1)
+		}
+	}
+
+	const display = phrase.map(({ value }) => value).join(' ') || comment
+	const name = [display, ...angles].filter(Boolean).join(' ') || address
+	if (address === name) {
+		return address.includes('@') ? { address, name: '' } : { address: '', name }
+	}
+	return { address, name }
 }
 
 // Split top-level address tokens and convert each mailbox or group.
@@ -182,7 +133,7 @@ export function addressparser(address?: string | string[]) {
 			(token.value === ',' || token.value === ';')
 		) {
 			if (tokens.length > 0) {
-				addresses.push(...convertAddressTokens(tokens))
+				addresses.push(convertAddressTokens(tokens))
 			}
 			tokens = []
 		} else {
@@ -191,7 +142,7 @@ export function addressparser(address?: string | string[]) {
 	}
 
 	if (tokens.length > 0) {
-		addresses.push(...convertAddressTokens(tokens))
+		addresses.push(convertAddressTokens(tokens))
 	}
 
 	return addresses
