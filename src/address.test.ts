@@ -15,6 +15,106 @@ describe('addressparser', () => {
 		])
 	})
 
+	it.each([
+		'"sales@east"@example.test',
+		String.raw`"sales@east \"desk\" \\,;<>"@example.test`,
+		'"sales@east"@[IPv6:2001:db8::7]',
+		'"sales@east"@[zone:east;west]',
+		'""@example.test',
+	])('preserves the raw quoted local-part in %s', (address) => {
+		const expected = { address, name: '' }
+		const backup = { address: 'backup@example.test', name: '' }
+		expect(addressparser(address)).toEqual([expected])
+		expect(addressparser(`<${address}>`)).toEqual([expected])
+		expect(addressparser([address, backup.address])).toEqual([expected, backup])
+		expect(addressparser(`Dispatch: ${address}; ${backup.address}`)).toEqual([
+			{ name: 'Dispatch', group: [expected] },
+			backup,
+		])
+	})
+
+	it.each(['example.test', 'relay', '[192.0.2.1]', '[IPv6:2001:db8::7]'])(
+		'round-trips dot-strings, qtext and quoted-pairs at %s',
+		(domain) => {
+			const printable = Array.from({ length: 95 }, (_, i) =>
+				String.fromCharCode(32 + i)
+			)
+			const locals = [
+				"!#$%&'*+-/=?^_`{|}~.user",
+				...printable
+					.filter((char) => char !== '"' && char !== '\\')
+					.map((char) => `"${char}@desk"`),
+				...printable.map((char) => `"\\${char}@desk"`),
+			]
+			const backup = { address: 'backup@example.test', name: '' }
+			for (const local of locals) {
+				const address = `${local}@${domain}`
+				const expected = { address, name: '' }
+				expect(addressparser(address), address).toEqual([expected])
+				expect(
+					addressparser(`Desk: ${address}, ${backup.address};`),
+					address
+				).toEqual([{ name: 'Desk', group: [expected, backup] }])
+			}
+		}
+	)
+
+	it.each([
+		'relay@[IPv6:2001:db8::7]',
+		'relay@[zone:east;west]',
+		'Équipe@exämple.test',
+	])('preserves a bare unquoted mailbox span as written: %s', (address) => {
+		expect(addressparser(`Desk: ${address}; backup@example.test`)).toEqual([
+			{ name: 'Desk', group: [{ address, name: '' }] },
+			{ address: 'backup@example.test', name: '' },
+		])
+	})
+
+	it.each([
+		'alice@desk+archive.test',
+		String.raw`alice@[192.0.2.\1]`,
+		'alice@relay.',
+	])(
+		'retains the legacy spelling of %s through header formatting and reparse',
+		(to) => {
+			const message = new Message({ from: 'sender@example.test', to })
+			expect(message.header.to).toBe(to)
+			expect(addressparser(message.header.to)).toEqual([
+				{ address: to, name: '' },
+			])
+		}
+	)
+
+	it('protects a bare domain literal next to group member comments', () => {
+		const address = 'relay@[zone:east;west]'
+		expect(
+			addressparser(`Dispatch:(West)${address}(Desk); backup@example.test`)
+		).toEqual([
+			{ name: 'Dispatch', group: [{ address, name: 'West Desk' }] },
+			{ address: 'backup@example.test', name: '' },
+		])
+	})
+
+	it.each([
+		['"memo@annotation.test"', 'memo@annotation.test'],
+		['(memo@annotation.test)', 'memo@annotation.test'],
+		['memo@annotation.test <>', 'memo@annotation.test'],
+		['a@example.test b@example.test', 'a@example.test b@example.test'],
+		['broken..local@example.test', 'broken..local@example.test'],
+		['local@example.test@elsewhere.test', 'local@example.test@elsewhere.test'],
+	])('does not guess a mailbox from %s', (input, name) => {
+		expect(addressparser(input)).toEqual([{ address: '', name }])
+	})
+
+	it('distinguishes a quoted display name containing @ from a quoted local-part', () => {
+		expect(addressparser('"sales@east" <sales@example.test>')).toEqual([
+			{ address: 'sales@example.test', name: 'sales@east' },
+		])
+		expect(addressparser('"sales@east"@example.test (Sales desk)')).toEqual([
+			{ address: '"sales@east"@example.test', name: 'Sales desk' },
+		])
+	})
+
 	it('should handle multiple addresses correctly', () => {
 		expect(addressparser('andris@tr.ee, andris@example.com')).toEqual([
 			{ address: 'andris@tr.ee', name: '' },
