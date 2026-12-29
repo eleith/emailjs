@@ -8,7 +8,7 @@ import { mimeWordEncode } from './mime.js'
 
 type HeaderValue = MessageHeaders[string]
 
-const ADDRESS_FIELD = /^(from|to|cc|bcc|return-path)$/
+const ADDRESS_FIELD = /^(from|sender|to|cc|bcc|return-path)$/
 
 function normalizeHeader(
 	originalName: string,

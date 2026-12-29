@@ -1,4 +1,9 @@
-import { addressHeaderWords, parseAddressList } from './address.js'
+import {
+	addressHeaderWords,
+	flattenAddressGroups,
+	parseAddressList,
+	parseSingleAddress,
+} from './address.js'
 import { parseReturnPath, type ParsedEnvelopeHeaders } from './smtp-envelope.js'
 import type { Message, MessageAttachment, MessageHeaders } from './message.js'
 import {
@@ -98,6 +103,8 @@ function serializeMessageHeaders({
 	parsed,
 }: MessageHeaderView): string {
 	const fields: string[] = []
+	let fromMailboxes = 0
+	let hasSender = false
 	for (const name of enumerableHeaderNames) {
 		assertValidHeaderName(name)
 		const field = name.toLowerCase()
@@ -124,16 +131,32 @@ function serializeMessageHeaders({
 				: parseAddressList(header[name])
 			if (!Array.isArray(addresses))
 				throw new Error('Invalid MIME address field')
+			if (field === 'from')
+				fromMailboxes += flattenAddressGroups(addresses).length
 			fields.push(serializeAddressHeader(name, addressHeaderWords(addresses)))
 			continue
 		}
 		const value = header[name]
 		if (value == null) continue
+		if (field === 'sender') {
+			if (hasSender) throw new Error('Duplicate MIME Sender header')
+			const sender = parseSingleAddress(value)
+			if (!sender || ('group' in sender && sender.group.length > 1)) {
+				throw new Error('Invalid MIME Sender header: expected a single address')
+			}
+			fields.push(serializeAddressHeader(name, addressHeaderWords([sender])))
+			hasSender = true
+			continue
+		}
 		fields.push(
 			field === 'subject'
 				? serializeSubject(value)
 				: serializeHeader(name, value)
 		)
+	}
+	// RFC 6854 counts mailboxes inside any From groups toward this requirement.
+	if (fromMailboxes > 1 && !hasSender) {
+		throw new Error('Multiple From mailboxes require a Sender header')
 	}
 	return fields.join('')
 }

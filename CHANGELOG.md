@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   long address fields without splitting mailboxes or MIME encoded words.
   `return-path` must select exactly one usable mailbox; an invalid value falls
   back to `From` and is omitted from MIME.
+- Require a valid MIME `Sender` when `From` contains multiple mailboxes,
+  including group members, without changing SMTP envelope selection.
 
 ## [6.1.0] - 2026-12-18
 

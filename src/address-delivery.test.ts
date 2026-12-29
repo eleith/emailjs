@@ -87,14 +87,19 @@ describe('address header delivery', () => {
 		expect(writes[1]).toBe(`RCPT TO:<${mailbox}>\r\n`)
 	})
 
-	it.each([false, true])(
-		'preserves a group in the From header (assigned: %s)',
-		async (assigned) => {
+	it.each([
+		{ assigned: false, returnPath: undefined },
+		{ assigned: true, returnPath: 'bounce@origin.test' },
+	])(
+		'preserves From groups without using Sender as the SMTP path (assigned: $assigned)',
+		async ({ assigned, returnPath }) => {
 			const client = new SMTPClient({})
 			const peers = scriptedRelay(client)
 			const from = [sender, 'Private: member@origin.test;']
 			const message = new Message({
 				from: assigned ? sender : from,
+				sender: 'Dispatch <dispatch@origin.test>',
+				'return-path': returnPath,
 				to: backup,
 				text: 'body',
 			})
@@ -104,7 +109,11 @@ describe('address header delivery', () => {
 			relay.greet()
 			const writes = await relay.acceptMessage()
 			await expect(delivery).resolves.toBe(message)
-			expect(writes[0]).toBe(`mail FROM:<${sender}>\r\n`)
+			expect(writes.slice(0, 3)).toEqual([
+				`mail FROM:<${returnPath ?? sender}>\r\n`,
+				`RCPT TO:<${backup}>\r\n`,
+				'data\r\n',
+			])
 			const parsed = await simpleParser(writes.slice(3, -1).join(''))
 			expect(parsed.from).toMatchObject({
 				value: [
@@ -112,8 +121,62 @@ describe('address header delivery', () => {
 					{ group: [{ address: 'member@origin.test' }] },
 				],
 			})
+			expect(parsed.headers.get('sender')).toMatchObject({
+				value: [{ address: 'dispatch@origin.test', name: 'Dispatch' }],
+			})
 		}
 	)
+
+	it.each([
+		{
+			label: 'missing',
+			value: undefined,
+			error: 'Multiple From mailboxes require a Sender header',
+		},
+		...[
+			['a list', 'dispatch@origin.test, other@origin.test'],
+			[
+				'a group with two mailboxes',
+				'Team: dispatch@origin.test, other@origin.test;',
+			],
+			['invalid folding', 'dispatch@\norigin.test'],
+		].map(([label, value]) => ({
+			label,
+			value,
+			error: 'Invalid MIME Sender header',
+		})),
+	])(
+		'rejects multiple From authors before connecting when Sender is $label',
+		async ({ value, error }) => {
+			const client = new SMTPClient({})
+			const peers = scriptedRelay(client)
+			const message = new Message({
+				from: [sender, 'Private: member@origin.test;'],
+				sender: value,
+				to: backup,
+				text: 'body',
+			})
+			await expect(client.sendAsync(message)).rejects.toThrow(error)
+			expect(peers).toHaveLength(0)
+		}
+	)
+
+	it('does not satisfy the Sender requirement with a header that will not be emitted', async () => {
+		const client = new SMTPClient({})
+		const peers = scriptedRelay(client)
+		const message = new Message({
+			from: [sender, 'other@origin.test'],
+			to: backup,
+			text: 'body',
+		})
+		Object.defineProperty(message.header, 'sender', {
+			value: 'dispatch@origin.test',
+		})
+		await expect(client.sendAsync(message)).rejects.toThrow(
+			'Multiple From mailboxes require a Sender header'
+		)
+		expect(peers).toHaveLength(0)
+	})
 
 	it.each([
 		['ali (note). ce@(edge)example.test', 'ali.ce@example.test'],

@@ -65,7 +65,7 @@ function unfoldAddressHeader(input: string) {
 	return unfolded
 }
 
-type AddressProduction = 'address-list' | 'mailbox'
+type AddressProduction = 'address' | 'address-list' | 'mailbox'
 
 function parseAddressHeader(input: string, startAt: AddressProduction) {
 	try {
@@ -95,6 +95,12 @@ function parseField(
 			: mailboxObject(entry)
 	)
 	if (result.every(hasWellFormedText)) return result
+}
+
+export function parseSingleAddress(value: unknown): AddressEntry | undefined {
+	return typeof value === 'string'
+		? parseField(value, 'address')?.[0]
+		: undefined
 }
 
 export function parseMailbox(input: string) {
