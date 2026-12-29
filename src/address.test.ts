@@ -1,12 +1,19 @@
 import { describe, it, expect } from 'vitest'
 import {
 	addressparser,
-	convertPersonToAddress,
-	convertRecipientsToAddress,
+	addressHeaderWords,
 	flattenAddressGroups,
+	parseAddressList,
 } from './address.js'
 import { SMTPClient } from './client.js'
 import { Message } from './message.js'
+
+function formatAddressList(input: string | string[]) {
+	const parsed = parseAddressList(input)
+	if (!Array.isArray(parsed))
+		throw new Error('Expected a complete address list')
+	return addressHeaderWords(parsed).join(' ')
+}
 
 describe('addressparser', () => {
 	it('should handle single address correctly', () => {
@@ -27,7 +34,7 @@ describe('addressparser', () => {
 		expect(addressparser(address)).toEqual([expected])
 		expect(addressparser(`<${address}>`)).toEqual([expected])
 		expect(addressparser([address, backup.address])).toEqual([expected, backup])
-		expect(addressparser(`Dispatch: ${address}; ${backup.address}`)).toEqual([
+		expect(addressparser(`Dispatch: ${address};, ${backup.address}`)).toEqual([
 			{ name: 'Dispatch', group: [expected] },
 			backup,
 		])
@@ -64,7 +71,7 @@ describe('addressparser', () => {
 		'relay@[zone:east;west]',
 		'Équipe@exämple.test',
 	])('preserves a bare unquoted mailbox span as written: %s', (address) => {
-		expect(addressparser(`Desk: ${address}; backup@example.test`)).toEqual([
+		expect(addressparser(`Desk: ${address};, backup@example.test`)).toEqual([
 			{ name: 'Desk', group: [{ address, name: '' }] },
 			{ address: 'backup@example.test', name: '' },
 		])
@@ -75,35 +82,37 @@ describe('addressparser', () => {
 		String.raw`alice@[192.0.2.\1]`,
 		'alice@relay.',
 	])(
-		'retains the legacy spelling of %s through header formatting and reparse',
+		'does not rewrite the unsupported domain spelling in %s into a mailbox',
 		(to) => {
+			expect(addressparser(to)).toEqual([{ address: '', name: to }])
 			const message = new Message({ from: 'sender@example.test', to })
 			expect(message.header.to).toBe(to)
-			expect(addressparser(message.header.to)).toEqual([
-				{ address: to, name: '' },
-			])
 		}
 	)
 
 	it('protects a bare domain literal next to group member comments', () => {
 		const address = 'relay@[zone:east;west]'
 		expect(
-			addressparser(`Dispatch:(West)${address}(Desk); backup@example.test`)
+			addressparser(`Dispatch:(West)${address}(Desk);, backup@example.test`)
 		).toEqual([
-			{ name: 'Dispatch', group: [{ address, name: 'West Desk' }] },
+			{ name: 'Dispatch', group: [{ address, name: '' }] },
 			{ address: 'backup@example.test', name: '' },
 		])
 	})
 
 	it.each([
-		['"memo@annotation.test"', 'memo@annotation.test'],
-		['(memo@annotation.test)', 'memo@annotation.test'],
-		['memo@annotation.test <>', 'memo@annotation.test'],
-		['a@example.test b@example.test', 'a@example.test b@example.test'],
-		['broken..local@example.test', 'broken..local@example.test'],
-		['local@example.test@elsewhere.test', 'local@example.test@elsewhere.test'],
-	])('does not guess a mailbox from %s', (input, name) => {
-		expect(addressparser(input)).toEqual([{ address: '', name }])
+		'"memo@annotation.test"',
+		'(memo@annotation.test)',
+		'memo@annotation.test <>',
+		'a@example.test b@example.test',
+		'broken..local@example.test',
+		'local@example.test@elsewhere.test',
+		'andris andris@tr.ee',
+		'andris@tr.ee; andris@example.com;',
+		'andris@tr.ee (reinman) andris',
+		'FirstName Surname-WithADash :: Company <firstname@company.com>',
+	])('does not guess a mailbox from %s', (input) => {
+		expect(addressparser(input)).toEqual([{ address: '', name: input }])
 	})
 
 	it('distinguishes a quoted display name containing @ from a quoted local-part', () => {
@@ -111,7 +120,7 @@ describe('addressparser', () => {
 			{ address: 'sales@example.test', name: 'sales@east' },
 		])
 		expect(addressparser('"sales@east"@example.test (Sales desk)')).toEqual([
-			{ address: '"sales@east"@example.test', name: 'Sales desk' },
+			{ address: '"sales@east"@example.test', name: '' },
 		])
 	})
 
@@ -140,12 +149,6 @@ describe('addressparser', () => {
 		])
 	})
 
-	it('should handle unquoted name, unquoted address correctly', () => {
-		expect(addressparser('andris andris@tr.ee')).toEqual([
-			{ name: 'andris', address: 'andris@tr.ee' },
-		])
-	})
-
 	it('should handle empty group correctly', () => {
 		expect(addressparser('Undisclosed:;')).toEqual([
 			{ name: 'Undisclosed', group: [] },
@@ -166,17 +169,10 @@ describe('addressparser', () => {
 		])
 	})
 
-	it('should handle semicolon as a delimiter', () => {
-		expect(addressparser('andris@tr.ee; andris@example.com;')).toEqual([
-			{ address: 'andris@tr.ee', name: '' },
-			{ address: 'andris@example.com', name: '' },
-		])
-	})
-
 	it('should handle mixed group correctly', () => {
 		expect(
 			addressparser(
-				'Test User <test.user@mail.ee>, Disclosed:andris@tr.ee, andris@example.com;,,,, Undisclosed:;'
+				'Test User <test.user@mail.ee>, Disclosed:andris@tr.ee, andris@example.com;, Undisclosed:;'
 			)
 		).toEqual([
 			{ address: 'test.user@mail.ee', name: 'Test User' },
@@ -191,39 +187,23 @@ describe('addressparser', () => {
 		])
 	})
 
-	it('semicolon as delimiter should not break group parsing ', () => {
-		expect(
-			addressparser(
-				'Test User <test.user@mail.ee>; Disclosed:andris@tr.ee, andris@example.com;,,,, Undisclosed:; bob@example.com;'
-			)
-		).toEqual([
-			{ address: 'test.user@mail.ee', name: 'Test User' },
-			{
-				name: 'Disclosed',
-				group: [
-					{
-						address: 'andris@tr.ee',
-						name: '',
-					},
-					{
-						address: 'andris@example.com',
-						name: '',
-					},
-				],
-			},
+	it('requires a comma after a group when another mailbox follows', () => {
+		const input = 'Undisclosed:; bob@example.com'
+		expect(addressparser(input)).toEqual([{ address: '', name: input }])
+		expect(addressparser('Undisclosed:;, bob@example.com')).toEqual([
 			{ name: 'Undisclosed', group: [] },
 			{ address: 'bob@example.com', name: '' },
 		])
 	})
 
-	it('should handle name from comment correctly', () => {
+	it('does not turn a comment into a display name', () => {
 		expect(addressparser('andris@tr.ee (andris)')).toEqual([
-			{ name: 'andris', address: 'andris@tr.ee' },
+			{ name: '', address: 'andris@tr.ee' },
 		])
 	})
 
-	it('should handle skip comment correctly', () => {
-		expect(addressparser('andris@tr.ee (reinman) andris')).toEqual([
+	it('prefers the explicit display name to a comment', () => {
+		expect(addressparser('andris (reinman) <andris@tr.ee>')).toEqual([
 			{ name: 'andris', address: 'andris@tr.ee' },
 		])
 	})
@@ -235,60 +215,55 @@ describe('addressparser', () => {
 	it('should handle apostrophe in name correctly', () => {
 		expect(addressparser("O'Neill")).toEqual([{ name: "O'Neill", address: '' }])
 	})
+})
 
-	it('should handle particularly bad input, unescaped colon correctly', () => {
-		expect(
-			addressparser(
-				'FirstName Surname-WithADash :: Company <firstname@company.com>'
-			)
-		).toEqual([
-			{
-				name: 'FirstName Surname-WithADash',
-				group: [
-					{
-						name: undefined,
-						group: [{ address: 'firstname@company.com', name: 'Company' }],
-					},
-				],
-			},
+describe('mailbox identity', () => {
+	it('does not strip a non-ASCII space from a mailbox', () => {
+		const address = '\u00a0alice@example.test'
+		const framed = `<${address}>`
+		expect(addressparser(framed)).toEqual([{ address, name: '' }])
+		expect(formatAddressList(framed)).toBe(framed)
+		expect(addressparser(address)[0].address).toBe('')
+	})
+
+	it('does not accept text that Haraka decodes into a lone surrogate', () => {
+		const mailbox = 'alice@example.test'
+		expect(addressparser(`"Desk 🙂" <${mailbox}>`)).toEqual([
+			{ address: mailbox, name: 'Desk 🙂' },
 		])
+		expect(addressparser(String.raw`"Desk \🙂" <${mailbox}>`)[0].address).toBe(
+			''
+		)
 	})
 })
 
 describe('address formatting', () => {
 	it('preserves ordinary mailbox-list formatting for senders', () => {
-		expect(convertPersonToAddress('Mira <mira@origin.test>')).toBe(
+		expect(formatAddressList('Mira <mira@origin.test>')).toBe(
 			'=?UTF-8?Q?Mira?= <mira@origin.test>'
 		)
-		expect(
-			convertPersonToAddress(['first@origin.test', 'last@origin.test'])
-		).toBe('first@origin.test, last@origin.test')
+		expect(formatAddressList(['first@origin.test', 'last@origin.test'])).toBe(
+			'first@origin.test, last@origin.test'
+		)
 	})
 
 	it.each([
 		[
 			'Dispatch: Mira <mira@delivery.test>, otis@delivery.test;',
-			'=?UTF-8?Q?Dispatch?=: =?UTF-8?Q?Mira?= <mira@delivery.test>, otis@delivery.test;',
+			'=?UTF-8?Q?Dispatch?= : =?UTF-8?Q?Mira?= <mira@delivery.test>, otis@delivery.test;',
 		],
-		['Private:;', '=?UTF-8?Q?Private?=:;'],
-		[
-			'Dispatch:: Otis <otis@delivery.test>;',
-			'=?UTF-8?Q?Dispatch?=: =?UTF-8?Q?Otis?= <otis@delivery.test>;',
-		],
+		['Private:;', '=?UTF-8?Q?Private?= :;'],
 	])(
 		'formats recipient groups without discarding members: %s',
 		(input, expected) => {
-			expect(convertRecipientsToAddress(input)).toBe(expected)
+			expect(formatAddressList(input)).toBe(expected)
 		}
 	)
 
 	it('formats mixed mailboxes and groups supplied as an array', () => {
 		expect(
-			convertRecipientsToAddress([
-				'mira@delivery.test',
-				'Dispatch: otis@delivery.test;',
-			])
-		).toBe('mira@delivery.test, =?UTF-8?Q?Dispatch?=: otis@delivery.test;')
+			formatAddressList(['mira@delivery.test', 'Dispatch: otis@delivery.test;'])
+		).toBe('mira@delivery.test, =?UTF-8?Q?Dispatch?= : otis@delivery.test;')
 	})
 })
 
@@ -304,16 +279,14 @@ describe('flattenAddressGroups', () => {
 		expect(result[2]).toBe(first)
 	})
 
-	it('collects nested mailbox members and skips empty groups without mutating them', () => {
-		const first = { address: 'mira@delivery.test' }
-		const second = { address: 'otis@delivery.test' }
-		const nested = { name: 'Inner', group: [second] }
-		const group = { name: 'Workshop', group: [first, nested] }
+	it('collects group members and skips empty groups without mutating them', () => {
+		const first = { name: 'Mira', address: 'mira@delivery.test' }
+		const second = { name: 'Otis', address: 'otis@delivery.test' }
+		const group = { name: 'Workshop', group: [first, second] }
 		const empty = { name: 'Private', group: [] }
 
 		expect(flattenAddressGroups([empty, group])).toEqual([first, second])
-		expect(group.group).toEqual([first, nested])
-		expect(nested.group).toEqual([second])
+		expect(group.group).toEqual([first, second])
 		expect(empty.group).toEqual([])
 	})
 
@@ -329,6 +302,22 @@ describe('addressparser contexts', () => {
 	const backup = 'backup@delivery.test'
 	const nestedComment = `Dispatch (zone (west) note <${annotation}>) <${destination}>`
 
+	it('does not expose mailbox text inside deeply nested comments', () => {
+		const comment = '('.repeat(4096) + annotation + ')'.repeat(4096)
+		expect(addressparser(`Desk ${comment} <${destination}>`)).toEqual([
+			{ name: 'Desk', address: destination },
+		])
+	})
+
+	it('does not recover a later mailbox from repeated unfinished literals', () => {
+		const input =
+			'Review: box@[unfinished;'.repeat(2048) +
+			`Last: box@[IPv6:2001:db8::7];, ${backup}`
+		const result = addressparser(input)
+		expect(result).toHaveLength(1)
+		expect(result[0].address).toBe('')
+	})
+
 	it('keeps nested comment contents out of the recipient list', () => {
 		expect(addressparser(`${nestedComment}, Backup <${backup}>`)).toEqual([
 			{ name: 'Dispatch', address: destination },
@@ -336,9 +325,9 @@ describe('addressparser contexts', () => {
 		])
 	})
 
-	it('preserves ordinary nested comment text', () => {
+	it('accepts nested comments without turning them into display names', () => {
 		expect(addressparser(`${destination} (region (west) desk)`)).toEqual([
-			{ name: 'region (west) desk', address: destination },
+			{ name: '', address: destination },
 		])
 	})
 
@@ -376,7 +365,7 @@ describe('addressparser contexts', () => {
 
 	it('still handles ordinary group members and a following mailbox', () => {
 		expect(
-			addressparser(`Review: Dispatch <${destination}>; Backup <${backup}>`)
+			addressparser(`Review: Dispatch <${destination}>;, Backup <${backup}>`)
 		).toEqual([
 			{
 				name: 'Review',
@@ -387,16 +376,33 @@ describe('addressparser contexts', () => {
 	})
 
 	it.each([
-		['nested comments', '(outer (inner); tail)', 'outer (inner); tail'],
-		['escaped comment closer', String.raw`(outer \) ; tail)`, 'outer ) ; tail'],
-		['escaped comment opener', String.raw`(outer \( ; tail)`, 'outer ( ; tail'],
-		['quotes in a comment', '(outer "quoted; text")', 'outer "quoted; text"'],
+		['nested comments', '(outer (inner); tail)'],
+		['escaped comment closer', String.raw`(outer \) ; tail)`],
+		['escaped comment opener', String.raw`(outer \( ; tail)`],
+		['quotes in a comment', '(outer "quoted; text")'],
+	])('keeps group members intact with %s', (_label, comment) => {
+		const following = { name: '', address: backup }
+		expect(
+			addressparser(`Review: ${comment} <${destination}>;, <${backup}>`)
+		).toEqual([
+			{ name: 'Review', group: [{ address: destination, name: '' }] },
+			following,
+		])
+		expect(
+			addressparser(`Review: <${destination}> ${comment};, <${backup}>`)
+		).toEqual([
+			{ name: 'Review', group: [{ address: destination, name: '' }] },
+			following,
+		])
+	})
+
+	it.each([
 		['escaped quote', String.raw`"Desk \"; west"`, 'Desk "; west'],
 		['parentheses in a quoted name', '"Desk (; west)"', 'Desk (; west)'],
 		['escaped backslash', String.raw`"Desk \\"`, 'Desk \\'],
 	])('decodes %s once when parsing group members', (_label, prefix, name) => {
 		expect(
-			addressparser(`Review: ${prefix} <${destination}>; <${backup}>`)
+			addressparser(`Review: ${prefix} <${destination}>;, <${backup}>`)
 		).toEqual([
 			{ name: 'Review', group: [{ name, address: destination }] },
 			{ name: '', address: backup },

@@ -37,7 +37,7 @@
 		"vite": "^7.3.8"
 	},
 	"engines": {
-		"node": ">=18"
+		"node": ">=22"
 	},
 	"files": [
 		"dist",
@@ -61,5 +61,8 @@
 		"test:coverage": "vitest run --coverage",
 		"prepublishOnly": "npm run build"
 	},
-	"license": "MIT"
+	"license": "MIT",
+	"dependencies": {
+		"@haraka/email-address": "3.1.7"
+	}
 }

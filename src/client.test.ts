@@ -1,3 +1,4 @@
+import { simpleParser } from 'mailparser'
 import { describe, it, expect, onTestFinished, vi } from 'vitest'
 import { setImmediate } from 'node:timers/promises'
 import { Readable } from 'stream'
@@ -12,7 +13,14 @@ describe('SMTPClient', () => {
 		const client = new SMTPClient({ logger })
 		scriptedRelay(client)
 		expect('smtp' in client).toBe(false)
-		client.send(new Message({ from: 'me', to: 'you', text: 'hi' }), vi.fn())
+		client.send(
+			new Message({
+				from: 'me@example.test',
+				to: 'you@example.test',
+				text: 'hi',
+			}),
+			vi.fn()
+		)
 		expect(logger).toHaveBeenCalled()
 		for (const receiver of logger.mock.contexts)
 			expect(receiver).toBeUndefined()
@@ -66,12 +74,14 @@ describe('SMTPClient', () => {
 				`mail FROM:<${useReturnPath ? returnPath : from}>\r\n`,
 				`RCPT TO:<${recipient}>\r\n`,
 			])
-			const mime = writes.join('')
-			expect(mime).toContain(`From: ${from}\r\n`)
-			const toHeader = useReturnPath
-				? `=?UTF-8?Q?Dispatch?=: ${recipient};`
-				: to
-			expect(mime).toContain(`To: ${toHeader}\r\n`)
+			const parsed = await simpleParser(writes.slice(3, -1).join(''))
+			expect(parsed.from).toMatchObject({ value: [{ address: from }] })
+			const mailbox = { address: recipient }
+			expect(parsed.to).toMatchObject({
+				value: [
+					useReturnPath ? { name: 'Dispatch', group: [mailbox] } : mailbox,
+				],
+			})
 		}
 	)
 
@@ -139,10 +149,12 @@ describe('SMTPClient', () => {
 		const firstWire = firstWrites.join('')
 		const secondWire = secondWrites.join('')
 		expect(firstWire).toContain('From: first-sender@example.test\r\n')
+		expect(firstWire).toContain('Return-Path: <bounces@example.test>\r\n')
 		expect(firstWire).toContain('To: first@example.test\r\n')
 		expect(firstWire).toContain('X-Snapshot: first attachment\r\n')
 		expect(firstWire).toContain(`\r\n\r\n${firstBody}\r\n`)
 		expect(secondWire).toContain('From: second-sender@example.test\r\n')
+		expect(secondWire).not.toContain('Return-Path:')
 		expect(secondWire).toContain('To: second@example.test\r\n')
 		expect(secondWire).toContain('X-Snapshot: second attachment\r\n')
 		expect(secondWire).toContain(`\r\n\r\n${secondBody}\r\n`)
@@ -232,6 +244,30 @@ describe('SMTPClient', () => {
 		expect(peers).toHaveLength(0)
 	})
 
+	it('reads an address getter on plain send options only once', async () => {
+		const client = new SMTPClient({})
+		const peers = scriptedRelay(client)
+		const readTo = vi
+			.fn<() => string>()
+			.mockReturnValueOnce('recipient@example.test')
+		const options = {
+			from: 'sender@example.test',
+			get to() {
+				return readTo()
+			},
+			subject: 'subject',
+			text: 'body',
+		}
+		const delivery = client.sendAsync(options)
+		const [relay] = peers
+		relay.greet()
+		const writes = await relay.acceptMessage()
+		await expect(delivery).resolves.toBeInstanceOf(Message)
+		expect(readTo).toHaveBeenCalledTimes(1)
+		expect(writes[1]).toBe('RCPT TO:<recipient@example.test>\r\n')
+		expect(writes.join('')).toContain('To: recipient@example.test\r\n')
+	})
+
 	it('rejects a visible address list with non-string entries', () => {
 		const client = new SMTPClient({})
 		const peers = scriptedRelay(client)
@@ -244,7 +280,7 @@ describe('SMTPClient', () => {
 		const done = vi.fn()
 		client.send(message, done)
 		expect(done).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ message: 'Invalid MIME header value' }),
+			expect.objectContaining({ message: 'Invalid SMTP envelope recipient' }),
 			message
 		)
 		expect(peers).toHaveLength(0)
@@ -267,7 +303,7 @@ describe('SMTPClient', () => {
 			to: ['valid@example.test', input],
 		})),
 	])(
-		'rejects an invalid envelope $field before writing MAIL ($to)',
+		'rejects an invalid envelope $field before dialing and leaves the client usable ($to)',
 		async ({ field, from, to }) => {
 			const client = new SMTPClient({ domain: 'client.test' })
 			const peers = scriptedRelay(client)
@@ -279,23 +315,15 @@ describe('SMTPClient', () => {
 			})
 			const rejected = vi.fn()
 			const delivered = vi.fn()
-			const reported = new Promise<void>((resolve) => {
-				client.send(invalid, (err, message) => {
-					rejected(err, message)
-					resolve()
-				})
-			})
-			client.send(next, delivered)
-
-			const [relay] = peers
-			relay.greet()
-			expect(rejected).not.toHaveBeenCalled()
-			expect(relay.write.mock.calls).toEqual([['ehlo client.test\r\n']])
-			await reported
+			client.send(invalid, rejected)
+			expect(peers).toHaveLength(0)
 			expect(rejected).toHaveBeenCalledExactlyOnceWith(
 				expect.objectContaining({ message: `Invalid SMTP envelope ${field}` }),
 				invalid
 			)
+			client.send(next, delivered)
+			const [relay] = peers
+			relay.greet()
 			expect(peers).toHaveLength(1)
 			expect(relay.write.mock.calls).toEqual([
 				['ehlo client.test\r\n'],
@@ -304,6 +332,11 @@ describe('SMTPClient', () => {
 			const writes = await relay.acceptMessage()
 			expect(writes).toContain('RCPT TO:<next-recipient@example.test>\r\n')
 			expect(delivered).toHaveBeenCalledExactlyOnceWith(null, next)
+			const writesBeforeRejection = relay.write.mock.calls.length
+			await expect(client.sendAsync(invalid)).rejects.toThrow(
+				`Invalid SMTP envelope ${field}`
+			)
+			expect(relay.write).toHaveBeenCalledTimes(writesBeforeRejection)
 		}
 	)
 
@@ -469,10 +502,6 @@ describe('SMTPClient', () => {
 			bcc: ['gannon3@gmail.com'],
 		})
 
-		msg.header.to = [msg.header.to as string]
-		msg.header.cc = [msg.header.cc as string]
-		msg.header.bcc = [msg.header.bcc as string]
-
 		const { isValid } = msg.checkValidity()
 		const stack = new SMTPClient({ host: 'localhost' }).createMessageStack(msg)
 
@@ -490,8 +519,6 @@ describe('SMTPClient', () => {
 			from: ['zelda@gmail.com'],
 			to: ['gannon1@gmail.com'],
 		})
-		msg.header.from = [msg.header.from as string]
-
 		const { isValid } = msg.checkValidity()
 		expect(isValid).toBe(true)
 	})
@@ -792,7 +819,11 @@ describe('SMTPClient', () => {
 	it('keeps a retry queued when the login failure callback sends again', () => {
 		const client = new SMTPClient({ user: 'user', password: 'password' })
 		const peers = scriptedRelay(client)
-		const msg = new Message({ from: 'me', to: 'you', text: 'hi' })
+		const msg = new Message({
+			from: 'me@example.test',
+			to: 'you@example.test',
+			text: 'hi',
+		})
 		const retry = vi.fn()
 		const first = vi.fn(() => client.send(msg, retry))
 		client.send(msg, first)

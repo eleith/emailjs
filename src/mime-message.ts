@@ -1,7 +1,5 @@
-import {
-	convertPersonToAddress,
-	convertRecipientsToAddress,
-} from './address.js'
+import { addressHeaderWords, parseAddressList } from './address.js'
+import { parseReturnPath, type ParsedEnvelopeHeaders } from './smtp-envelope.js'
 import type { Message, MessageAttachment, MessageHeaders } from './message.js'
 import {
 	prepareMimeAttachment,
@@ -9,12 +7,14 @@ import {
 } from './mime-attachment.js'
 import {
 	assertValidHeaderName,
+	serializeAddressHeader,
 	serializeHeader,
 	serializeSubject,
 } from './mime-header.js'
 
 const CRLF = '\r\n'
 const BCC_HEADER_FILTER = /bcc/i
+const NON_ASCII = /[^\p{ASCII}]/u
 
 export interface PreparedMimeMessage {
 	headers: string
@@ -25,7 +25,7 @@ export interface PreparedMimeMessage {
 interface MessageHeaderView {
 	header: Partial<MessageHeaders>
 	enumerableHeaderNames?: readonly string[]
-	envelopeValues?: Partial<MessageHeaders>
+	parsed?: ParsedEnvelopeHeaders
 }
 
 interface PreparedAttachmentTree {
@@ -46,6 +46,17 @@ export interface Multipart {
 }
 
 export type MimePart = TextPart | Multipart | PreparedMimeAttachment
+
+function hasNonAsciiPartHeaders(part: MimePart): boolean {
+	if (part.kind === 'multipart') return part.parts.some(hasNonAsciiPartHeaders)
+	return NON_ASCII.test(part.headers)
+}
+
+export function assertAsciiHeaders(message: PreparedMimeMessage) {
+	if (NON_ASCII.test(message.headers) || hasNonAsciiPartHeaders(message.part)) {
+		throw new Error('SMTPUTF8 is required for non-ASCII MIME headers')
+	}
+}
 
 function multipart(
 	subtype: Multipart['subtype'],
@@ -84,29 +95,40 @@ function prepareAttachmentTree(
 function serializeMessageHeaders({
 	header,
 	enumerableHeaderNames = Object.keys(header),
-	envelopeValues,
+	parsed,
 }: MessageHeaderView): string {
 	const fields: string[] = []
 	for (const name of enumerableHeaderNames) {
 		assertValidHeaderName(name)
+		const field = name.toLowerCase()
+		const visibleAddress = field === 'from' || field === 'to' || field === 'cc'
+		// Managed delivery only captures canonical lowercase keys. Reject an
+		// alias instead of emitting or silently dropping an uncaptured address.
+		if (
+			parsed &&
+			name !== field &&
+			(visibleAddress || field === 'bcc' || field === 'return-path')
+		) {
+			throw new Error('Use lowercase address keys in Message.header')
+		}
 		// Preserve the legacy filter, including custom names containing "bcc".
 		if (BCC_HEADER_FILTER.test(name)) continue
-		let value =
-			envelopeValues && Object.hasOwn(envelopeValues, name)
-				? envelopeValues[name]
-				: header[name]
-		if (value == null) continue
-		const field = name.toLowerCase()
-		if (
-			Array.isArray(value) &&
-			value.every((item) => typeof item === 'string')
-		) {
-			if (field === 'to' || field === 'cc') {
-				value = convertRecipientsToAddress(value)
-			} else if (field === 'from') {
-				value = convertPersonToAddress(value)
-			}
+		if (field === 'return-path') {
+			const path = parsed ? parsed.returnPath : parseReturnPath(header[name])
+			if (path) fields.push(serializeHeader(name, `<${path}>`))
+			continue
 		}
+		if (visibleAddress) {
+			const addresses = parsed
+				? parsed.addresses[field]
+				: parseAddressList(header[name])
+			if (!Array.isArray(addresses))
+				throw new Error('Invalid MIME address field')
+			fields.push(serializeAddressHeader(name, addressHeaderWords(addresses)))
+			continue
+		}
+		const value = header[name]
+		if (value == null) continue
 		fields.push(
 			field === 'subject'
 				? serializeSubject(value)

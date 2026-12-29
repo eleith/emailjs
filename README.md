@@ -18,7 +18,7 @@ SMTP server.
 - **Rich Content:** Send HTML emails and include multiple attachments.
 - **Flexible Attachments:** Attachments can be files, data streams, or plain
   strings.
-- **UTF-8 Ready:** Full support for UTF-8 in headers and body.
+- **UTF-8 Content:** UTF-8 message bodies and MIME-encoded display names and subjects.
 - **Built-in Type Declarations:** first-class TypeScript support.
 - **Greylisting Awareness:** Automatically handles
   [greylisting](http://projects.puremagic.com/greylisting/whitepaper.html) to
@@ -36,6 +36,7 @@ npm install emailjs
 
 ### Requirements
 
+- Node.js 22 or later.
 - Access to an SMTP Server.
 - If your email service (like Gmail) uses two-step verification, you'll need an
   application-specific password.
@@ -188,7 +189,7 @@ sends reconnect automatically. Idle connections close on their own.
 
 ### `new Message(headers)`
 
-Constructs an RFC2822-compliant message object.
+Constructs a MIME message.
 
 ```javascript
 const headers = {
@@ -233,7 +234,8 @@ alternative message body such as HTML.
 
 ### `Message#checkValidity()`
 
-Synchronously validates that a `Message` is properly formed before sending.
+Synchronously checks required address fields and attachment sources. Managed
+SMTP delivery performs address parsing and envelope validation separately.
 
 ```javascript
 const { isValid, validationError } = message.checkValidity()

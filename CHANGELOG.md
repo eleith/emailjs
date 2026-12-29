@@ -7,14 +7,38 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Breaking
+
+- Require Node.js 22 or later.
+- Parse address fields as complete lists with `@haraka/email-address`. Use
+  `Name <mailbox@example.com>` for a display name and commas between list
+  entries, including after a group. Each array element must be complete on its
+  own. Standalone semicolon separators and recovery from malformed address lists
+  are no longer supported. An invalid recipient list rejects the delivery before
+  connecting rather than sending to a subset.
+- Keep original address strings and array entries in `Message.header` instead
+  of formatting them at construction. Comments no longer become display names.
+- Check managed paths against RFC 5321. Managed SMTP does not negotiate
+  `SMTPUTF8`, so non-ASCII envelope mailboxes are rejected without rewriting
+  them. Reject raw non-ASCII MIME headers before connecting. Use the ASCII
+  spelling of an internationalized domain.
+
 ### Fixed
 
-- Preserve bare mailboxes with quoted local-parts or address literals in message
+- Preserve mailboxes with quoted local-parts or address literals in message
   headers and SMTP envelopes. Thanks to RXCommit for reporting the quoted
   local-part issue.
 - Recognize complete bare mailboxes rather than guessing from substrings, quoted
   display names, or comments. Do not guess between multiple bare mailboxes in
   the same list entry.
+- Validate raw address-field framing before normalization. Empty-looking fields
+  with invalid control characters no longer disappear from the envelope check.
+- Keep address groups in `From` and do not trim mailbox characters when
+  rendering addresses. Render managed address headers from the same parsed
+  snapshot used for SMTP, including headers edited after construction. Fold
+  long address fields without splitting mailboxes or MIME encoded words.
+  `return-path` must select exactly one usable mailbox; an invalid value falls
+  back to `From` and is omitted from MIME.
 
 ## [6.1.0] - 2026-12-18
 
