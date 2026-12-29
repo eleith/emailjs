@@ -576,6 +576,68 @@ describe('SMTPClient', () => {
 		}
 	})
 
+	it('sends the stream captured from plain options without reading it before DATA', async () => {
+		const client = new SMTPClient({})
+		const peers = scriptedRelay(client)
+		const html = '<p>Streamed alternative</p>'
+		const read = vi.fn(function (this: Readable) {
+			this.push(html)
+			this.push(null)
+		})
+		const stream = new Readable({ read })
+		onTestFinished(() => {
+			stream.destroy()
+		})
+		const getStream = vi
+			.fn<() => Readable | undefined>()
+			.mockReturnValueOnce(stream)
+		const done = vi.fn()
+		client.send(
+			{
+				from: 'sender@example.test',
+				to: 'recipient@example.test',
+				subject: 'subject',
+				attachment: {
+					alternative: true,
+					get stream() {
+						return getStream()
+					},
+				},
+			},
+			done
+		)
+
+		expect(peers).toHaveLength(1)
+		const [relay] = peers
+		relay.greet()
+		relay.acceptEnvelope()
+		await setImmediate()
+		expect(read).not.toHaveBeenCalled()
+		const startOfMime = relay.write.mock.calls.length
+		await relay.acceptData()
+		expect(done).toHaveBeenCalledExactlyOnceWith(null, expect.any(Message))
+		const mime = relay.write.mock.calls
+			.slice(startOfMime, -1)
+			.map(([data]) => data)
+			.join('')
+		expect((await simpleParser(mime)).html).toBe(html)
+		expect(getStream).toHaveBeenCalledTimes(1)
+	})
+
+	it('rejects a prepared alternative with no source when plain options have no text', async () => {
+		const client = new SMTPClient({})
+		const peers = scriptedRelay(client)
+		await expect(
+			client.sendAsync({
+				from: 'sender@example.test',
+				to: 'recipient@example.test',
+				subject: 'subject',
+				attachment: { alternative: true },
+			})
+		).rejects.toThrow('attachment has no data associated with it')
+		expect(peers).toHaveLength(0)
+	})
+
 	it('client accepts array attachments', () => {
 		const msg = {
 			from: 'zelda@gmail.com',

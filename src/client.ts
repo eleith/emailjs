@@ -43,14 +43,14 @@ type DeliveryStack = Pick<
 	'message' | 'callback' | 'from' | 'to' | 'returnPath'
 >
 
-function hasRequiredOptions({ header, text, alternative }: Message): boolean {
-	return Boolean(
-		header.from &&
-		(header.to || header.cc || header.bcc) &&
-		(text !== undefined ||
-			(alternative?.alternative === true &&
-				(alternative.data || alternative.path)))
-	)
+function hasRequiredSendOptions({
+	header,
+	text,
+	alternative,
+}: Message): boolean {
+	if (!header.from) return false
+	if (!header.to && !header.cc && !header.bcc) return false
+	return text !== undefined || alternative?.alternative === true
 }
 
 function captureEnvelopeHeaders(header: EnvelopeHeaders): EnvelopeHeaders {
@@ -123,13 +123,18 @@ export class SMTPClient {
 	) {
 		let delivery: QueuedDelivery
 		try {
-			if (msg instanceof Message) {
-				delivery = this.#prepareDelivery(msg, callback)
-			} else {
-				const message = new Message(msg)
-				if (!hasRequiredOptions(message))
-					throw new Error('message is not a valid Message instance')
-				delivery = this.#prepareDelivery(message, callback)
+			const fromOptions = !(msg instanceof Message)
+			const message = fromOptions ? new Message(msg) : msg
+			if (fromOptions && !hasRequiredSendOptions(message)) {
+				throw new Error('message is not a valid Message instance')
+			}
+			delivery = this.#prepareDelivery(message, callback)
+			if (fromOptions && message.text === undefined) {
+				const { alternativeBody } = delivery.mime
+				if (!alternativeBody)
+					throw new Error('message requires an alternative body')
+				const error = preparedAttachmentValidationError([alternativeBody])
+				if (error) throw new Error(error)
 			}
 		} catch (error) {
 			callback(

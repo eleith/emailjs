@@ -24,6 +24,7 @@ const NON_ASCII = /[^\p{ASCII}]/u
 export interface PreparedMimeMessage {
 	headers: string
 	part: MimePart
+	alternativeBody?: PreparedMimeAttachment
 	topLevelRegularAttachments: PreparedMimeAttachment[]
 }
 
@@ -187,18 +188,18 @@ export function prepareMimeMessage(
 
 	headers += `MIME-Version: 1.0${CRLF}`
 	const prepared = new Map<MessageAttachment, PreparedAttachmentTree | null>()
-	if (alternative) {
-		part = multipart('alternative', [
-			part,
-			prepareAttachmentTree(alternative, prepared).part,
-		])
-	}
+	const alternativeTree = alternative
+		? prepareAttachmentTree(alternative, prepared)
+		: undefined
+	if (alternativeTree)
+		part = multipart('alternative', [part, alternativeTree.part])
 	const regular = Array.from(attachments, (item) =>
 		prepareAttachmentTree(item, prepared)
 	)
 	return {
 		headers,
 		part: multipart('mixed', [part, ...regular.map(({ part }) => part)]),
+		alternativeBody: alternativeTree?.leaf,
 		topLevelRegularAttachments: regular.map(({ leaf }) => leaf),
 	}
 }
