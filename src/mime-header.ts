@@ -1,5 +1,6 @@
 const CRLF = '\r\n'
 const MAX_ENCODED_HEADER_LINE_LENGTH = 76
+const MAX_HEADER_LINE_OCTETS = 998
 
 export function isValidHeaderName(name: string): boolean {
 	// RFC 5322 ftext: printable ASCII except space and colon.
@@ -43,6 +44,35 @@ function headerLine(name: string, value: string): string {
 
 export function serializeHeader(name: string, value: unknown): string {
 	return headerLine(name, sanitizeHeaderValue(value))
+}
+
+export function serializeAddressHeader(
+	name: string,
+	words: readonly string[]
+): string {
+	if (!words.length) return ''
+	const prefix = `${formatHeaderName(name)}:`
+	let lineOctets = prefix.length
+	const chunks = [prefix]
+	for (const word of words) {
+		if (/[\r\n]/.test(word)) throw new Error('Invalid MIME address header')
+		const octets = Buffer.byteLength(word, 'utf8') + 1 // separating space
+		if (octets > MAX_HEADER_LINE_OCTETS)
+			throw new Error('MIME address token exceeds line length limit')
+		// RFC 2047 limits lines with encoded words to 76 characters. Use that
+		// target throughout the field, except for an indivisible long mailbox.
+		if (
+			lineOctets > 0 &&
+			lineOctets + octets > MAX_ENCODED_HEADER_LINE_LENGTH
+		) {
+			chunks.push(CRLF)
+			lineOctets = 0
+		}
+		chunks.push(' ', word)
+		lineOctets += octets
+	}
+	chunks.push(CRLF)
+	return chunks.join('')
 }
 
 export function serializeSubject(value: unknown): string {

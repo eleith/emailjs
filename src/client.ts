@@ -1,4 +1,4 @@
-import { addressparser, flattenAddressGroups } from './address.js'
+import type { AddressObject } from './address.js'
 import type { MessageAttachment, MessageHeaders } from './message.js'
 import { Message, streamPreparedMessage } from './message.js'
 import {
@@ -6,9 +6,14 @@ import {
 	requiredAddressHeaderError,
 	type EnvelopeHeaders,
 } from './message-validation.js'
-import { prepareMimeMessage, type PreparedMimeMessage } from './mime-message.js'
+import {
+	assertAsciiHeaders,
+	prepareMimeMessage,
+	type PreparedMimeMessage,
+} from './mime-message.js'
 import { SMTPError, SMTPErrorStates } from './error.js'
 import { getSession, type SmtpSession } from './smtp-session.js'
+import { parseEnvelopeHeaders, projectEnvelope } from './smtp-envelope.js'
 import type { DataTransfer } from './smtp-data.js'
 import type { SMTPConnectionOptions } from './connection.js'
 import { SMTPConnection, SMTPState } from './connection.js'
@@ -28,7 +33,7 @@ export interface MessageStack {
 	text: string
 	returnPath?: string
 	from: string
-	to: ReturnType<typeof addressparser>
+	to: AddressObject[]
 	cc: string[]
 	bcc: string[]
 }
@@ -38,19 +43,14 @@ type DeliveryStack = Pick<
 	'message' | 'callback' | 'from' | 'to' | 'returnPath'
 >
 
-function isInlineAlternative(attachment?: MessageAttachment): boolean {
+function hasRequiredOptions({ header, text, alternative }: Message): boolean {
 	return Boolean(
-		attachment?.alternative === true && (attachment.data || attachment.path)
+		header.from &&
+		(header.to || header.cc || header.bcc) &&
+		(text !== undefined ||
+			(alternative?.alternative === true &&
+				(alternative.data || alternative.path)))
 	)
-}
-
-function canMakeMessage(msg: MessageHeaders): boolean {
-	if (!msg.from || !(msg.to || msg.cc || msg.bcc)) return false
-	if (msg.text !== undefined) return true
-	const { attachment } = msg
-	return Array.isArray(attachment)
-		? attachment.some(isInlineAlternative)
-		: isInlineAlternative(attachment)
 }
 
 function captureEnvelopeHeaders(header: EnvelopeHeaders): EnvelopeHeaders {
@@ -63,43 +63,6 @@ function captureEnvelopeHeaders(header: EnvelopeHeaders): EnvelopeHeaders {
 			return [name, Array.isArray(value) ? value.slice() : value]
 		})
 	)
-}
-
-function parseRecipients(value?: string | string[]) {
-	if (!(typeof value === 'string' || Array.isArray(value)) || !value.length) {
-		return []
-	}
-	return flattenAddressGroups(addressparser(value))
-}
-
-function createStack(
-	message: Message,
-	callback: MessageCallback,
-	{ from, to, cc, bcc, 'return-path': returnPath }: EnvelopeHeaders
-): DeliveryStack {
-	const [sender] = addressparser(from)
-	if (!sender) throw new Error('No sender found in message')
-
-	const recipients = parseRecipients(to)
-	for (const list of [cc, bcc]) {
-		// Deduplicate across fields, not within a single field.
-		const seen = new Set(recipients.map(({ address }) => address))
-		for (const recipient of parseRecipients(list)) {
-			if (!seen.has(recipient.address)) recipients.push(recipient)
-		}
-	}
-
-	const stack: DeliveryStack = {
-		message,
-		callback,
-		from: sender.address as string,
-		to: recipients,
-	}
-	if (typeof returnPath === 'string' && returnPath) {
-		const [mailbox] = addressparser(returnPath)
-		if (mailbox) stack.returnPath = mailbox.address
-	}
-	return stack
 }
 
 interface QueuedDelivery {
@@ -160,15 +123,14 @@ export class SMTPClient {
 	) {
 		let delivery: QueuedDelivery
 		try {
-			let message: Message
 			if (msg instanceof Message) {
-				message = msg
-			} else if (canMakeMessage(msg)) {
-				message = new Message(msg)
+				delivery = this.#prepareDelivery(msg, callback)
 			} else {
-				throw new Error('message is not a valid Message instance')
+				const message = new Message(msg)
+				if (!hasRequiredOptions(message))
+					throw new Error('message is not a valid Message instance')
+				delivery = this.#prepareDelivery(message, callback)
 			}
-			delivery = this.#prepareDelivery(message, callback)
 		} catch (error) {
 			callback(
 				error instanceof Error
@@ -188,18 +150,22 @@ export class SMTPClient {
 	): QueuedDelivery {
 		const header = message.header
 		const enumerableHeaderNames = Object.keys(header)
-		const envelope = captureEnvelopeHeaders(header)
-		const addressError = requiredAddressHeaderError(envelope)
+		const captured = captureEnvelopeHeaders(header)
+		const addressError = requiredAddressHeaderError(captured)
 		if (addressError) throw new Error(addressError)
 
-		const stack = createStack(message, callback.bind(this), envelope)
-		if (stack.to.length === 0) throw new Error('No recipients found in message')
-
+		const parsed = parseEnvelopeHeaders(captured)
+		const stack = {
+			message,
+			callback: callback.bind(this),
+			...projectEnvelope(parsed),
+		}
 		const mime = prepareMimeMessage(message, {
 			header,
 			enumerableHeaderNames,
-			envelopeValues: envelope,
+			parsed,
 		})
+		assertAsciiHeaders(mime)
 		const attachmentError = preparedAttachmentValidationError(
 			mime.topLevelRegularAttachments
 		)
@@ -225,11 +191,12 @@ export class SMTPClient {
 			/* ø */
 		}
 	): MessageStack {
-		return createStack(
+		const parsed = parseEnvelopeHeaders(captureEnvelopeHeaders(message.header))
+		return {
 			message,
-			callback.bind(this),
-			message.header
-		) as MessageStack
+			callback: callback.bind(this),
+			...projectEnvelope(parsed),
+		} as MessageStack
 	}
 
 	#resumeQueueAfterQuit() {

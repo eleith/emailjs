@@ -1,7 +1,3 @@
-import {
-	convertPersonToAddress,
-	convertRecipientsToAddress,
-} from './address.js'
 import type { MessageAttachment, MessageHeaders } from './message.js'
 import {
 	headerNamesWithInheritedDefaults,
@@ -12,8 +8,7 @@ import { mimeWordEncode } from './mime.js'
 
 type HeaderValue = MessageHeaders[string]
 
-const RECIPIENT_FIELD = /^(to|cc|bcc)$/
-const LEGACY_ADDRESS_PREFIX = /^(cc|bcc|to|from)/
+const ADDRESS_FIELD = /^(from|to|cc|bcc|return-path)$/
 
 function normalizeHeader(
 	originalName: string,
@@ -21,12 +16,9 @@ function normalizeHeader(
 	value: HeaderValue
 ) {
 	if (originalName === 'subject') return mimeWordEncode(value as string)
-	if (RECIPIENT_FIELD.test(fieldName)) {
-		return convertRecipientsToAddress(value as string | string[])
-	}
-	if (LEGACY_ADDRESS_PREFIX.test(fieldName)) {
-		return convertPersonToAddress(value as string | string[])
-	}
+	// Keep original address spelling and framing for validation at read/send time.
+	if (ADDRESS_FIELD.test(fieldName))
+		return Array.isArray(value) ? value.slice() : value
 	return typeof value === 'string' ? sanitizeHeaderValue(value) : value
 }
 
@@ -62,6 +54,9 @@ export function readMessageOptions(input: Partial<MessageHeaders>) {
 				attachments = [value]
 			}
 			continue
+		}
+		if (ADDRESS_FIELD.test(fieldName) && fields.has(fieldName)) {
+			throw new Error(`Duplicate address header: ${fieldName}`)
 		}
 		fields.set(fieldName, normalizeHeader(originalName, fieldName, value))
 	}

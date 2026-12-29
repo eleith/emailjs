@@ -327,10 +327,6 @@ describe('Client Integration', () => {
 			bcc: ['gannon3@gmail.com'],
 		})
 
-		msg.header.to = [msg.header.to as string]
-		msg.header.cc = [msg.header.cc as string]
-		msg.header.bcc = [msg.header.bcc as string]
-
 		const { isValid } = msg.checkValidity()
 		const stack = client.createMessageStack(msg)
 
@@ -348,9 +344,6 @@ describe('Client Integration', () => {
 			from: ['zelda@gmail.com'],
 			to: ['gannon1@gmail.com'],
 		})
-		// accessing private header for test
-		msg.header.from = [msg.header.from as string]
-
 		const { isValid } = msg.checkValidity()
 		expect(isValid).toBe(true)
 	})

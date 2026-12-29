@@ -237,8 +237,8 @@ describe('Message', () => {
 	it('reads large message body correctly', async () => {
 		const largeText = 'a'.repeat(1024 * 100) // 100KB
 		const msg = new Message({
-			from: 'me',
-			to: 'you',
+			from: 'me@example.test',
+			to: 'you@example.test',
 			text: largeText,
 		})
 		const output = await msg.readAsync()
@@ -247,8 +247,8 @@ describe('Message', () => {
 
 	it('closes nested boundaries in order and preserves both attachments', async () => {
 		const msg = new Message({
-			from: 'me',
-			to: 'you',
+			from: 'me@example.test',
+			to: 'you@example.test',
 			text: 'plain text',
 			attachment: [
 				{
@@ -324,9 +324,9 @@ describe('Message', () => {
 
 	it('excludes BCC from output headers', async () => {
 		const msg = new Message({
-			from: 'me',
-			to: 'you',
-			bcc: 'secret',
+			from: 'me@example.test',
+			to: 'you@example.test',
+			bcc: 'secret@example.test',
 			text: 'hi',
 		})
 		const output = await msg.readAsync()
@@ -350,20 +350,13 @@ describe('Message', () => {
 
 	describe('recipient groups', () => {
 		it.each(['to', 'cc', 'bcc'] as const)(
-			'preserves group syntax and member names in %s',
+			'renders groups and member names in %s only when visible',
 			async (field) => {
 				const msg = new Message({
 					from: 'Sender <sender@origin.test>',
 					[field]:
 						'Dispatch desk: "Mira; west" <mira@delivery.test>, Otis <otis@delivery.test>;',
 				})
-				const header = msg.header[field] as string
-				expect(header).toMatch(/^=\?UTF-8\?Q\?Dispatch_desk\?=: /)
-				expect(header.endsWith(';')).toBe(true)
-				expect(header).toContain('mira@delivery.test')
-				expect(header).toContain('otis@delivery.test')
-				expect(header).not.toContain('undefined')
-
 				const output = await msg.readAsync()
 				const parsed = await simpleParser(output)
 				if (field === 'bcc') {
@@ -392,7 +385,7 @@ describe('Message', () => {
 				from: 'sender@origin.test',
 				to: 'Réseau:;',
 			})
-			expect(msg.header.to).toBe('=?UTF-8?Q?R=C3=A9seau?=:;')
+			expect(msg.header.to).toBe('Réseau:;')
 			expect((await simpleParser(await msg.readAsync())).to).toMatchObject({
 				value: [{ name: 'Réseau', group: [] }],
 			})
@@ -418,21 +411,65 @@ describe('Message', () => {
 			})
 		})
 
-		it('retains mailbox members recovered from malformed nested groups', async () => {
-			const msg = new Message({
-				from: 'sender@origin.test',
-				to: 'Dispatch:: Otis <otis@delivery.test>;',
-			})
-			expect(msg.header.to).not.toContain('undefined')
-			expect((await simpleParser(await msg.readAsync())).to).toMatchObject({
-				value: [
-					{
-						name: 'Dispatch',
-						group: [{ name: 'Otis', address: 'otis@delivery.test' }],
-					},
-				],
-			})
+		it.each([false, true])(
+			'rejects a malformed address list instead of writing partial MIME (assigned: %s)',
+			async (assigned) => {
+				const invalid =
+					'Dispatch:: Otis <otis@delivery.test>;, backup@delivery.test'
+				const msg = new Message({
+					from: 'sender@origin.test',
+					to: assigned ? 'backup@delivery.test' : invalid,
+				})
+				if (assigned) msg.header.to = invalid
+				await expect(msg.readAsync()).rejects.toThrow(
+					'Invalid MIME address field'
+				)
+			}
+		)
+	})
+
+	it('retains address strings and array boundaries until MIME preparation', async () => {
+		const from = 'José <sender (note) @origin.test>'
+		const to = ['alice@(edge)example.test', 'Desk <other@example.test>']
+		const message = new Message({ from, to })
+		expect(message.header.from).toBe(from)
+		expect(message.header.to).toEqual(to)
+		expect(message.header.to).not.toBe(to)
+		to[0] = 'not-selected@example.test'
+
+		const parsed = await simpleParser(await message.readAsync())
+		expect(parsed.from).toMatchObject({
+			value: [{ address: 'sender@origin.test', name: 'José' }],
 		})
+		expect(parsed.to).toMatchObject({
+			value: [
+				{ address: 'alice@example.test' },
+				{ address: 'other@example.test' },
+			],
+		})
+	})
+
+	describe('address display names', () => {
+		it.each([
+			['José Desk', 'José Desk'],
+			['=?UTF-8?B?Sm9zw6k=?= Desk', 'José Desk'],
+			['Desk =?UTF-8*fr?Q?Jos=C3=A9?=', 'Desk José'],
+		])(
+			'renders %s without encoding an encoded word again',
+			async (phrase, name) => {
+				for (const assigned of [false, true]) {
+					const address = 'alice@example.test'
+					const to = `${phrase} <${address}>`
+					const message = new Message({
+						from: 'sender@origin.test',
+						to: assigned ? address : to,
+					})
+					if (assigned) message.header.to = to
+					const parsed = await simpleParser(await message.readAsync())
+					expect(parsed.to).toMatchObject({ value: [{ address, name }] })
+				}
+			}
+		)
 	})
 
 	describe('Subject folding', () => {
@@ -547,8 +584,8 @@ describe('Message', () => {
 
 	it('accepts array of attachments in constructor', async () => {
 		const msg = new Message({
-			from: 'me',
-			to: 'you',
+			from: 'me@example.test',
+			to: 'you@example.test',
 			attachment: [
 				{ data: 'a', name: 'a.txt' },
 				{ data: 'b', name: 'b.txt' },
@@ -561,8 +598,8 @@ describe('Message', () => {
 
 	it('reads file attachment successfully', async () => {
 		const msg = new Message({
-			from: 'me',
-			to: 'you',
+			from: 'me@example.test',
+			to: 'you@example.test',
 			attachment: { path: 'test/attachments/smtp.txt', name: 'smtp.txt' },
 		})
 		const output = await msg.readAsync()
@@ -584,8 +621,8 @@ describe('Message', () => {
 
 	it('MessageStream handles pause and resume', async () => {
 		const msg = new Message({
-			from: 'me',
-			to: 'you',
+			from: 'me@example.test',
+			to: 'you@example.test',
 			text: 'content',
 		})
 		const stream = msg.stream()
@@ -597,8 +634,8 @@ describe('Message', () => {
 
 	it('outputs alternative content correctly', async () => {
 		const msg = new Message({
-			from: 'me',
-			to: 'you',
+			from: 'me@example.test',
+			to: 'you@example.test',
 			text: 'plain',
 			attachment: {
 				data: '<b>html</b>',
@@ -614,8 +651,8 @@ describe('Message', () => {
 	it('handles pause during output', () =>
 		new Promise<void>((done) => {
 			const msg = new Message({
-				from: 'me',
-				to: 'you',
+				from: 'me@example.test',
+				to: 'you@example.test',
 				text: 'a'.repeat(100000),
 			})
 			const stream = msg.stream()
@@ -650,8 +687,8 @@ describe('Message', () => {
 	it('streams buffer overflow correctly', async () => {
 		const hugeText = 'a'.repeat(20000)
 		const msg = new Message({
-			from: 'me',
-			to: 'you',
+			from: 'me@example.test',
+			to: 'you@example.test',
 			text: hugeText,
 		})
 		const output = await msg.readAsync()
@@ -660,9 +697,9 @@ describe('Message', () => {
 
 	it('outputs headers correctly excluding BCC', async () => {
 		const msg = new Message({
-			from: 'me',
-			to: 'you',
-			bcc: 'secret',
+			from: 'me@example.test',
+			to: 'you@example.test',
+			bcc: 'secret@example.test',
 			'X-Custom': 'value',
 		})
 		const output = await msg.readAsync()
@@ -754,6 +791,15 @@ describe('Message', () => {
 		const output = await message.readAsync()
 		expect(output).toContain('To: one@example.test, two@example.test\r\n')
 		expect(output).not.toMatch(/^(Return-Path|Attachment):/m)
+	})
+
+	it('does not repair an invalid Return-Path while rendering standalone MIME', async () => {
+		const message = new Message({ 'return-path': 'bounce@\norigin.test' })
+		expect(await message.readAsync()).not.toContain('Return-Path:')
+		message.header['return-path'] = 'bounce (note) @ origin.test'
+		expect(await message.readAsync()).toContain(
+			'Return-Path: <bounce@origin.test>\r\n'
+		)
 	})
 
 	it('does not re-encode caller-encoded attachment data', async () => {
