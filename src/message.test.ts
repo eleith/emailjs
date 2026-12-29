@@ -348,6 +348,46 @@ describe('Message', () => {
 		expect(output).toContain('X-Custom: custom value')
 	})
 
+	describe('MIME Sender', () => {
+		it('requires Sender when a single From group contains multiple authors', async () => {
+			const message = new Message({
+				from: 'Authors: first@origin.test, second@origin.test;',
+			})
+			await expect(message.readAsync()).rejects.toThrow(
+				'Multiple From mailboxes require a Sender header'
+			)
+		})
+
+		it.each(
+			[[], ['agent@origin.test']].map((members) => ({
+				members,
+				count: members.length,
+			}))
+		)('renders a Sender group with $count mailboxes', async ({ members }) => {
+			const message = new Message({
+				from: ['first@origin.test', 'second@origin.test'],
+				sender: `Dispatch: ${members.join(', ')};`,
+			})
+			const parsed = await simpleParser(await message.readAsync())
+			expect(parsed.headers.get('sender')).toMatchObject({
+				value: [
+					{ name: 'Dispatch', group: members.map((address) => ({ address })) },
+				],
+			})
+		})
+
+		it('rejects duplicate visible Sender fields', async () => {
+			const message = new Message({
+				from: 'first@origin.test',
+				sender: 'agent@origin.test',
+			})
+			message.header.Sender = 'other@origin.test'
+			await expect(message.readAsync()).rejects.toThrow(
+				'Duplicate MIME Sender header'
+			)
+		})
+	})
+
 	describe('recipient groups', () => {
 		it.each(['to', 'cc', 'bcc'] as const)(
 			'renders groups and member names in %s only when visible',

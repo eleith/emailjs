@@ -193,7 +193,7 @@ Constructs a MIME message.
 
 ```javascript
 const headers = {
-	from: 'sender@example.com', // 💌 Sender (required!)
+	from: 'author@example.com', // 💌 Author (required!)
 	to: 'recipient@example.com', // 📬 Recipients (at least one of to, cc, or bcc)
 	cc: 'carbon-copy@example.com', // 👥 CC recipients
 	bcc: 'blind-copy@example.com', // 🕵️‍♀️ BCC recipients
@@ -202,6 +202,10 @@ const headers = {
 	attachment: [{ data: 'Hello!' }], // 📎 One or more attachments
 }
 ```
+
+If `from` contains multiple mailboxes, including mailboxes inside groups, set
+`sender` to one address: a mailbox or a group with at most one mailbox. This
+identifies the transmitter in MIME and does not change the SMTP envelope sender.
 
 ### `Message#attach(options)`
 

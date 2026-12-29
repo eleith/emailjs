@@ -84,6 +84,7 @@ export interface MessageHeaders {
 	'return-path'?: string | null
 	date?: string
 	from: string | string[]
+	sender?: string | null
 	to: string | string[]
 	cc?: string | string[]
 	bcc?: string | string[]
