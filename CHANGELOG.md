@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   connecting rather than sending to a subset.
 - Keep original address strings and array entries in `Message.header` instead
   of formatting them at construction. Comments no longer become display names.
+- For managed SMTP delivery, use lowercase keys for delivery headers when
+  editing `Message.header` directly. The constructor and send options still
+  normalize casing.
 - Check managed paths against RFC 5321. Managed SMTP does not negotiate
   `SMTPUTF8`, so non-ASCII envelope mailboxes are rejected without rewriting
   them. Reject raw non-ASCII MIME headers before connecting. Use the ASCII
@@ -41,6 +44,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   back to `From` and is omitted from MIME.
 - Require a valid MIME `Sender` when `From` contains multiple mailboxes,
   including group members, without changing SMTP envelope selection.
+- Accept a streamed alternative as the only body when sending with an options
+  object. Read the stream only after the SMTP server accepts `DATA`.
 
 ## [6.1.0] - 2026-12-18
 
