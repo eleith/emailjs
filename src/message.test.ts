@@ -538,6 +538,14 @@ describe('Message', () => {
 		)
 	})
 
+	it.each([null, undefined])(
+		'omits a nullish Subject option (%s)',
+		async (value) => {
+			const message = new Message({ Subject: value })
+			expect(await message.readAsync()).not.toMatch(/^Subject:/m)
+		}
+	)
+
 	describe('Subject folding', () => {
 		function subjectLines(output: string) {
 			const match = output.match(/^Subject:.*(?:\r\n[ \t].*)*/m)

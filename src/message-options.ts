@@ -10,12 +10,9 @@ type HeaderValue = MessageHeaders[string]
 
 const ADDRESS_FIELD = /^(from|sender|to|cc|bcc|return-path)$/
 
-function normalizeHeader(
-	originalName: string,
-	fieldName: string,
-	value: HeaderValue
-) {
-	if (originalName === 'subject') return mimeWordEncode(value as string)
+function normalizeHeader(fieldName: string, value: HeaderValue) {
+	if (fieldName === 'subject' && value != null)
+		return mimeWordEncode(value as string)
 	// Keep original address spelling and framing for validation at read/send time.
 	if (ADDRESS_FIELD.test(fieldName))
 		return Array.isArray(value) ? value.slice() : value
@@ -58,7 +55,7 @@ export function readMessageOptions(input: Partial<MessageHeaders>) {
 		if (ADDRESS_FIELD.test(fieldName) && fields.has(fieldName)) {
 			throw new Error(`Duplicate address header: ${fieldName}`)
 		}
-		fields.set(fieldName, normalizeHeader(originalName, fieldName, value))
+		fields.set(fieldName, normalizeHeader(fieldName, value))
 	}
 
 	// fromEntries creates own data properties, even for names like __proto__.
