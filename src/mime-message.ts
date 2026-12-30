@@ -110,15 +110,6 @@ function serializeMessageHeaders({
 		assertValidHeaderName(name)
 		const field = name.toLowerCase()
 		const visibleAddress = field === 'from' || field === 'to' || field === 'cc'
-		// Managed delivery only captures canonical lowercase keys. Reject an
-		// alias instead of emitting or silently dropping an uncaptured address.
-		if (
-			parsed &&
-			name !== field &&
-			(visibleAddress || field === 'bcc' || field === 'return-path')
-		) {
-			throw new Error('Use lowercase address keys in Message.header')
-		}
 		// Preserve the legacy filter, including custom names containing "bcc".
 		if (BCC_HEADER_FILTER.test(name)) continue
 		if (field === 'return-path') {

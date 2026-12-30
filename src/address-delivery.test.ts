@@ -1,5 +1,5 @@
 import { simpleParser } from 'mailparser'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { SMTPClient } from './client.js'
 import { Message } from './message.js'
 import { scriptedRelay } from './test/scripted-relay.js'
@@ -439,8 +439,8 @@ describe('address header delivery', () => {
 		expect(peers).toHaveLength(0)
 	})
 
-	it.each(['To', 'Bcc'] as const)(
-		'rejects an uncaptured %s alias before connecting',
+	it.each(['To', 'Bcc', 'Return-Path'] as const)(
+		'rejects a miscapitalized %s key before connecting',
 		async (field) => {
 			const client = new SMTPClient({})
 			const peers = scriptedRelay(client)
@@ -450,6 +450,63 @@ describe('address header delivery', () => {
 				'Use lowercase address keys in Message.header'
 			)
 			expect(peers).toHaveLength(0)
+		}
+	)
+
+	it.each(['non-enumerable', 'inherited'] as const)(
+		'rejects a %s Bcc alias before reading address values or connecting',
+		(kind) => {
+			const client = new SMTPClient({})
+			const peers = scriptedRelay(client)
+			const message = new Message({ from: sender, to: backup, text: 'body' })
+			const readTo = vi.fn(() => backup)
+			Object.defineProperty(message.header, 'to', { get: readTo })
+			const target = kind === 'inherited' ? {} : message.header
+			const readBcc = vi.fn(() => 'other@example.test')
+			Object.defineProperty(target, 'Bcc', {
+				get: readBcc,
+				enumerable: kind === 'inherited',
+			})
+			if (kind === 'inherited') Object.setPrototypeOf(message.header, target)
+
+			const done = vi.fn()
+			client.send(message, done)
+			expect(readTo).not.toHaveBeenCalled()
+			expect(readBcc).not.toHaveBeenCalled()
+			expect(peers).toHaveLength(0)
+			expect(done).toHaveBeenCalledTimes(1)
+			expect(done.mock.calls[0][0]).toHaveProperty(
+				'message',
+				'Use lowercase address keys in Message.header'
+			)
+			expect(done.mock.calls[0][1]).toBe(message)
+		}
+	)
+
+	it.each(['constructor', 'non-enumerable', 'inherited'] as const)(
+		'delivers Bcc privately (%s)',
+		async (kind) => {
+			const client = new SMTPClient({})
+			const peers = scriptedRelay(client)
+			const message = new Message({
+				from: sender,
+				...(kind === 'constructor' ? { Bcc: backup } : {}),
+				text: 'body',
+			})
+			if (kind === 'non-enumerable')
+				Object.defineProperty(message.header, 'bcc', { value: backup })
+			if (kind === 'inherited')
+				Object.setPrototypeOf(message.header, { bcc: backup })
+
+			const delivery = client.sendAsync(message)
+			const [relay] = peers
+			relay.greet()
+			const writes = await relay.acceptMessage()
+			await expect(delivery).resolves.toBe(message)
+			expect(writes[1]).toBe(`RCPT TO:<${backup}>\r\n`)
+			const mime = writes.slice(3, -1).join('')
+			expect(mime).not.toMatch(/^Bcc:/im)
+			expect(mime).not.toContain(backup)
 		}
 	)
 

@@ -207,6 +207,11 @@ If `from` contains multiple mailboxes, including mailboxes inside groups, set
 `sender` to one address: a mailbox or a group with at most one mailbox. This
 identifies the transmitter in MIME and does not change the SMTP envelope sender.
 
+For example, `Bcc` in a headers object passed to `new Message()`, `send()`, or
+`sendAsync()` is normalized to `bcc`. When editing `message.header` directly,
+use lowercase delivery keys: `from`, `to`, `cc`, `bcc`, and `return-path`.
+Managed delivery rejects miscapitalized delivery keys rather than ignoring them.
+
 ### `Message#attach(options)`
 
 Adds an attachment to the message. Choose one source per attachment: `path`

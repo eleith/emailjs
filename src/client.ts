@@ -54,9 +54,30 @@ function hasRequiredSendOptions({
 }
 
 function captureEnvelopeHeaders(header: EnvelopeHeaders): EnvelopeHeaders {
-	const names = ['from', 'to', 'cc', 'bcc', 'return-path'] as const
+	const envelopeHeaderNames = [
+		'from',
+		'to',
+		'cc',
+		'bcc',
+		'return-path',
+	] as const
+	// Reject non-lowercase envelope keys before reading any header values.
+	// Inherited and non-enumerable keys count for delivery, even when not in MIME.
+	for (
+		let scope: object | null = header;
+		scope;
+		scope = Object.getPrototypeOf(scope)
+	) {
+		for (const name of Object.getOwnPropertyNames(scope)) {
+			const lowercase = name.toLowerCase()
+			if (name === lowercase) continue
+			if (envelopeHeaderNames.some((field) => field === lowercase)) {
+				throw new Error('Use lowercase address keys in Message.header')
+			}
+		}
+	}
 	// Determine membership before a getter can add or remove another field.
-	const present = names.filter((name) => name in header)
+	const present = envelopeHeaderNames.filter((name) => name in header)
 	return Object.fromEntries(
 		present.map((name) => {
 			const value = header[name]
