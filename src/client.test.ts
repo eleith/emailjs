@@ -268,6 +268,30 @@ describe('SMTPClient', () => {
 		expect(writes.join('')).toContain('To: recipient@example.test\r\n')
 	})
 
+	it.each(['subject', 'Subject'] as const)(
+		'encodes Unicode %s options before sending',
+		async (key) => {
+			const client = new SMTPClient({})
+			const peers = scriptedRelay(client)
+			const message = new Message({
+				from: 'sender@example.test',
+				to: 'recipient@example.test',
+				[key]: 'Café',
+				text: 'body',
+			})
+			const done = vi.fn()
+			client.send(message, done)
+			expect(done).not.toHaveBeenCalled()
+			const [relay] = peers
+			relay.greet()
+			const writes = await relay.acceptMessage()
+			expect(done).toHaveBeenCalledExactlyOnceWith(null, message)
+			const mime = writes.slice(3, -1).join('')
+			expect(mime).toMatch(/^Subject: [\x20-\x7e]+\r$/m)
+			expect((await simpleParser(mime)).subject).toBe('Café')
+		}
+	)
+
 	it('rejects a visible address list with non-string entries', () => {
 		const client = new SMTPClient({})
 		const peers = scriptedRelay(client)
