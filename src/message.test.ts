@@ -490,6 +490,32 @@ describe('Message', () => {
 	})
 
 	describe('address display names', () => {
+		it('folds a long Unicode display name without changing the name or mailbox', async () => {
+			const displayName = '京都の案内 Café 𝄢 '.repeat(8) + '受付'
+			const mailbox = 'alice@example.test'
+			const message = new Message({
+				from: 'sender@origin.test',
+				to: `"${displayName}" <${mailbox}>`,
+			})
+			const output = await message.readAsync()
+			const toHeader = output.match(/^To:[^\r\n]*(?:\r\n[ \t][^\r\n]*)*/m)?.[0]
+			if (!toHeader) throw new Error('Missing To header')
+			const encodedLines = toHeader
+				.split('\r\n')
+				.filter((line) => line.includes('=?'))
+			expect(encodedLines.length).toBeGreaterThan(1)
+			expect(encodedLines.every((line) => line.length <= 76)).toBe(true)
+
+			// A fold can separate encoded words, but it cannot split one.
+			const words = toHeader.slice('To:'.length).trim().split(/\s+/)
+			expect(words.pop()).toBe(`<${mailbox}>`)
+			for (const word of words)
+				expect(word).toMatch(/^=\?[^?\s]+\?[bq]\?[^?\s]+\?=$/i)
+			expect((await simpleParser(output)).to).toMatchObject({
+				value: [{ name: displayName, address: mailbox }],
+			})
+		})
+
 		it.each([
 			['José Desk', 'José Desk'],
 			['=?UTF-8?B?Sm9zw6k=?= Desk', 'José Desk'],
